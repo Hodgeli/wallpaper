@@ -11,6 +11,22 @@ from .config import NAMING_MODES
 _ILLEGAL = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 _MAX_SEGMENT = 30
 FALLBACK_KEYWORD = "wallpaper"
+FALLBACK_EXT = ".jpg"
+
+# 扩展名只认这个形状：一个点 + 1~6 个字母数字。
+# `guess_ext` 有白名单，但 `build_filename` 是公开的，`ext` 也可能是从
+# `downloaded.json` 里读回来的旧记录（那文件手改得动、也可能被别的版本写坏）。
+# 一个带 `/` 或 `..` 的 ext 会直接把文件写到别的目录去，这里一律挡掉。
+_EXT_OK = re.compile(r"^\.[A-Za-z0-9]{1,6}$")
+
+# Windows 保留设备名。**COM0 / LPT0 也在内**：MSDN 的清单只列到 COM1-9，
+# 但 Win32 的解析是按"`COM` + 数字"这个模式走的，`COM0`/`LPT0` 建文件同样会
+# 落到设备名空间里去（`NUL` 那套规则）。多防两个字符的成本是零。
+_RESERVED = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(10)),
+    *(f"LPT{i}" for i in range(10)),
+}
 
 
 def clean_segment(text: str, max_len: int = _MAX_SEGMENT) -> str:
@@ -32,11 +48,7 @@ def clean_segment(text: str, max_len: int = _MAX_SEGMENT) -> str:
     if len(s) > max_len:
         s = s[:max_len].rstrip("._ ")
     # Windows 保留设备名
-    if s.upper().split(".")[0] in {
-        "CON", "PRN", "AUX", "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }:
+    if s.upper().split(".")[0] in _RESERVED:
         s = "_" + s
     return s or FALLBACK_KEYWORD
 
@@ -56,6 +68,23 @@ def build_subdir(keyword: str) -> str:
     return clean_segment(primary_keyword(keyword))
 
 
+def _safe_ext(ext: str) -> str:
+    """把扩展名洗成一个"只可能是扩展名"的字符串。
+
+    `guess_ext` 的返回值有白名单，但 `build_filename` 是公开函数，`ext` 也可能
+    来自 `downloaded.json` 里的旧记录——那是个能被手改、也可能被别的版本写坏的
+    文件。`ext` 里出现 `/`、`\\` 或 `..` 就不是"扩展名写错"了，是**文件会被写到
+    别的目录去**；出现空格/引号则会生成一个 Windows 根本建不出来的名字。
+    形状不对一律退回 `.jpg`。
+    """
+    raw = str(ext or "").strip().lower()
+    if not raw:
+        return FALLBACK_EXT
+    if not raw.startswith("."):
+        raw = "." + raw
+    return raw if _EXT_OK.match(raw) else FALLBACK_EXT
+
+
 def build_filename(
     keyword: str,
     resolution: str,
@@ -68,7 +97,7 @@ def build_filename(
     if naming not in NAMING_MODES:
         naming = "keyword_res_id"
 
-    ext = ext if ext.startswith(".") else ("." + ext if ext else ".jpg")
+    ext = _safe_ext(ext)
     kw = clean_segment(primary_keyword(keyword))
     res = clean_segment(resolution or "unknown", 20)
     iid = clean_segment(image_id or "noid", 32)

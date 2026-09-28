@@ -83,24 +83,65 @@ def png_bytes(width: int = 64, height: int = 64, color=(200, 10, 10)) -> bytes:
     return buf.getvalue()
 
 
+def make_detail(iid: str = "abc12345", *, tags: list[str] | None = None,
+                uploader: str | None = "someone",
+                views: int = 4321, favorites: int = 100,
+                dimension_x: int = 3840, dimension_y: int = 2160
+                ) -> dict[str, Any]:
+    """造一份 wallhaven 详情接口的响应（`data` 那一层）。
+
+    详情接口比搜索接口**多** `tags` 和 `uploader`，这是它唯一的存在理由。
+    形状照官方来：`tags` 是 dict 列表，`uploader` 是对象。
+    `tags=None` 用一组默认标签；`uploader=None` / `views=0` 表示"接口没给"。
+    """
+    if tags is None:
+        tags = ["nature", "landscape", "sunset"]
+    return {
+        "id": iid,
+        "url": f"https://wallhaven.cc/w/{iid}",
+        "short_url": f"https://whvn.cc/{iid}",
+        "views": views,
+        "favorites": favorites,
+        "category": "nature",
+        "dimension_x": dimension_x,
+        "dimension_y": dimension_y,
+        "resolution": f"{dimension_x}x{dimension_y}",
+        "colors": ["#1a2b3c"],
+        "path": f"https://w.wallhaven.cc/full/ab/wallhaven-{iid}.jpg",
+        "thumbs": {"large": f"https://th.th/{iid}.jpg"},
+        "tags": [{"id": i, "name": name, "purity": "sfw"}
+                 for i, name in enumerate(tags, 1)],
+        "uploader": {"username": uploader} if uploader is not None else None,
+    }
+
+
 # ------------------------------------------------------------------- 假客户端
 class FakeClient:
     """假的 `WallhavenClient`。
 
-    只实现被调用到的两个方法。没配 `single` 却有人调 `fetch_json` 时直接
-    AssertionError——这类"测试没预料到的调用"应该吵出来，不该静默返回空。
+    只实现被调用到的三个方法。没配 `single` / `detail` 却有人调 `fetch_json` /
+    `fetch_detail` 时直接 AssertionError——这类"测试没预料到的调用"应该吵出来，
+    不该静默返回空。
     """
 
     def __init__(self, items: list[dict[str, Any]] | None = None, *,
                  single: dict[str, Any] | None = None,
                  search_error: Exception | None = None,
-                 fetch_error: Exception | None = None) -> None:
+                 fetch_error: Exception | None = None,
+                 detail: dict[str, Any] | None = None,
+                 detail_by_id: dict[str, dict[str, Any]] | None = None,
+                 detail_error: Exception | None = None) -> None:
         self.items = [dict(it) for it in (items or [])]
         self.single = dict(single) if single is not None else None
         self.search_error = search_error
         self.fetch_error = fetch_error
+        self.detail = dict(detail) if detail is not None else None
+        self.detail_by_id = ({k: dict(v) for k, v in detail_by_id.items()}
+                             if detail_by_id is not None else None)
+        self.detail_error = detail_error
         self.search_calls: list[dict[str, Any]] = []
         self.fetch_calls: list[str] = []
+        self.detail_calls: list[str] = []
 
     def search(self, keyword: str = "", page: int = 1, *, categories: str | None = None,
                atleast: str | None = None, ratios: str | None = None,
@@ -131,6 +172,25 @@ class FakeClient:
                 f"FakeClient 没配 single，却被要求 fetch_json({url})——"
                 "要么用例该给 single，要么被测代码不该走回查分支")
         return {"data": dict(self.single)}
+
+    def fetch_detail(self, image_id: str,
+                     on_wait: Callable[[float, str], None] | None = None
+                     ) -> dict[str, Any]:
+        self.detail_calls.append(str(image_id))
+        if self.detail_error is not None:
+            raise self.detail_error
+        if self.detail_by_id is not None:
+            iid = str(image_id)
+            if iid not in self.detail_by_id:
+                raise AssertionError(
+                    f"FakeClient 的 detail_by_id 里没有 {iid!r}——"
+                    "用例漏配了这条记录的详情")
+            return dict(self.detail_by_id[iid])
+        if self.detail is None:
+            raise AssertionError(
+                f"FakeClient 没配 detail，却被要求 fetch_detail({image_id})——"
+                "要么用例该给 detail，要么被测代码不该走详情分支")
+        return dict(self.detail)
 
 
 # ------------------------------------------------------------------- 假下载器

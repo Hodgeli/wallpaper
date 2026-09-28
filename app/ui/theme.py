@@ -175,3 +175,25 @@ def apply_theme(root: tk.Misc, mode: str | None = None) -> dict[str, str]:
 
 def font(size: int = 9, bold: bool = False) -> tuple:
     return ("Microsoft YaHei UI", size, "bold") if bold else ("Microsoft YaHei UI", size)
+
+
+# 等宽字体。**只在需要列对齐的地方用**（偏好面板的统计表这种）。
+# 中文界面不要拿它排正文——「微软雅黑」和它混排会显得很乱。
+#
+# 为什么必须换成等宽（实测数据，不是猜测）：在「微软雅黑 UI」9 号下量字符宽度，
+# `█` 是 9px、`░` 是 12px —— **同一个字体里两个方块字符不等宽**。
+# 用它们画进度条会得到一坨锯齿状的灰块，根本看不出"填了多少"。
+# 换成 Consolas：`█` `░` 空格 `M` 全是 7px，条子才齐。
+MONO_CANDIDATES = ("Consolas", "Cascadia Mono", "Lucida Console",
+                   "DejaVu Sans Mono", "Courier New")
+
+
+def mono_font(size: int = 9, bold: bool = False) -> tuple:
+    """等宽字体。用于画 `█░` 这类要靠字宽对齐的图。
+
+    候选里第一个必定存在（Consolas 是 Windows 自带的），所以不做存在性探测——
+    探测要建 root 窗口，在模块导入期做会踩到"多个 Tk 实例"的问题。
+    Tk 对不存在的字体家族会静默退回默认字体，不会抛异常。
+    """
+    base = MONO_CANDIDATES[0]
+    return (base, size, "bold") if bold else (base, size)

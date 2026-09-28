@@ -14,6 +14,7 @@ from ..config import (
     FILL_MODE_LABELS,
     NAMING_LABEL_TO_KEY,
     NAMING_MODES,
+    QUICK_TAGS,
     RATIO_CHOICES,
     RESOLUTION_CHOICES,
     SORTING_CHOICES,
@@ -25,6 +26,7 @@ from ..images import cache_size_mb, clear_cache, evict_cache
 from ..logsetup import get_logger
 from ..service import migrate_wallpapers
 from ..winwall import auto_resolution_text, describe_displays, open_in_explorer
+from .prefs_panel import PrefsPanel
 
 log = get_logger("ui.settings")
 
@@ -54,6 +56,8 @@ class SettingsTab(ttk.Frame):
         self.load_from_config()
         self.ui.on("migrate_ok", self._on_migrate_done)
         self.ui.on("migrate_err", self._on_migrate_err)
+        # 迁移的**数值进度**（backlog #24）。以前只有文本，进度条停在 0.1 不动。
+        self.ui.on("migrate_progress", self._on_migrate_progress)
 
     def cancel_pending_timers(self) -> None:
         """关窗时取消还没触发的定时器。
@@ -168,7 +172,23 @@ class SettingsTab(ttk.Frame):
             row=7, column=1, sticky="w", pady=(0, 8), padx=(0, 10))
         ttk.Label(g2, text="填 16 进制色值（如 0066cc）只搜主色调接近的图，留空表示不筛选。",
                   style="Hint.TLabel").grid(row=8, column=0, columnspan=2, sticky="w",
-                                            padx=10, pady=(0, 10))
+                                            padx=10, pady=(0, 6))
+
+        # ---- 首次使用引导（N17）
+        #
+        # 以前这里什么都没有：第一次用的人点「随机换一张」会被一个弹窗拦住
+        # （"默认关键词为空，要现在去设置页填吗？"），而设置页本身也没告诉他
+        # 该填什么——两个地方互相推。现在直接把可用的词摆出来，点一下就行。
+        ttk.Label(g2, text="没想好填什么？点一个试试（可重复点，会追加）：",
+                  style="Hint.TLabel").grid(row=9, column=0, columnspan=2, sticky="w",
+                                            padx=10, pady=(0, 4))
+        quick_box = ttk.Frame(g2, style="TFrame")
+        quick_box.grid(row=10, column=0, columnspan=2, sticky="w", padx=10,
+                       pady=(0, 10))
+        for i, word in enumerate(QUICK_TAGS):
+            ttk.Button(quick_box, text=word, width=13,
+                       command=lambda w=word: self._add_keyword(w)).grid(
+                row=i // 4, column=i % 4, padx=(0, 6), pady=(0, 4))
 
         # ---------------------------------------------------- 显示与内容
         g3 = ttk.Labelframe(holder, text=" 显示与内容 ")
@@ -199,19 +219,35 @@ class SettingsTab(ttk.Frame):
                         variable=self.var_nsfw).grid(row=4, column=0, columnspan=2,
                                                      sticky="w", padx=10, pady=(0, 6))
 
-        ttk.Label(g3, text="wallhaven API Key").grid(row=5, column=0, sticky="w",
-                                                     padx=10, pady=(0, 8))
-        self.var_apikey = tk.StringVar()
-        ttk.Entry(g3, textvariable=self.var_apikey, show="●").grid(
-            row=5, column=1, sticky="ew", pady=(0, 8), padx=(0, 10))
-        ttk.Label(g3, text="到 wallhaven.cc → My Account → Settings → API Key 免费申请。"
-                           "留空则只能搜 SFW 内容。",
+        self.var_offline_fallback = tk.BooleanVar()
+        ttk.Checkbutton(g3, text="wallhaven 连不上时，改从本地已下载的图里换一张（默认关闭）",
+                        variable=self.var_offline_fallback).grid(row=5, column=0,
+                                                                 columnspan=2, sticky="w",
+                                                                 padx=10, pady=(0, 2))
+        ttk.Label(g3, text="开启后，对方服务器故障 / 网络不通时不会直接报错，"
+                           "而是从历史图库里随机换一张。换到的不是新图，所以默认关闭。",
                   style="Hint.TLabel").grid(row=6, column=0, columnspan=2, sticky="w",
                                             padx=10, pady=(0, 10))
 
+        ttk.Label(g3, text="wallhaven API Key").grid(row=7, column=0, sticky="w",
+                                                     padx=10, pady=(0, 8))
+        self.var_apikey = tk.StringVar()
+        ttk.Entry(g3, textvariable=self.var_apikey, show="●").grid(
+            row=7, column=1, sticky="ew", pady=(0, 8), padx=(0, 10))
+        ttk.Label(g3, text="到 wallhaven.cc → My Account → Settings → API Key 免费申请。"
+                           "留空则只能搜 SFW 内容。",
+                  style="Hint.TLabel").grid(row=8, column=0, columnspan=2, sticky="w",
+                                            padx=10, pady=(0, 10))
+
+        # ---------------------------------------------------- 偏好学习
+        # 排在「显示与内容」之后、「网络代理」之前：它跟画面选择直接相关，
+        # 属于"内容"那一挂；网络是纯配置，往后放。
+        self.prefs_panel = PrefsPanel(holder, self.app)
+        self.prefs_panel.grid(row=3, column=0, **pad)
+
         # ---------------------------------------------------- 网络
         g4 = ttk.Labelframe(holder, text=" 网络代理 ")
-        g4.grid(row=3, column=0, **pad)
+        g4.grid(row=4, column=0, **pad)
         g4.columnconfigure(1, weight=1)
 
         ttk.Label(g4, text="代理模式").grid(row=0, column=0, sticky="w", padx=10, pady=8)
@@ -235,7 +271,7 @@ class SettingsTab(ttk.Frame):
 
         # ---------------------------------------------------- 缓存与关于
         g5 = ttk.Labelframe(holder, text=" 缓存与配置文件 ")
-        g5.grid(row=4, column=0, **pad)
+        g5.grid(row=5, column=0, **pad)
         g5.columnconfigure(1, weight=1)
 
         ttk.Label(g5, text="缩略图缓存上限").grid(row=0, column=0, sticky="w", padx=10, pady=8)
@@ -249,6 +285,32 @@ class SettingsTab(ttk.Frame):
         self.lbl_cache.pack(side="left", padx=10)
         ttk.Button(box, text="立即清理", command=self._clear_cache).pack(side="left")
 
+        # 后台任务的回执处理器**在这里注册一次**。绝不能放进点击回调里：
+        # `UiQueue.on` 是往列表里 append，既不查重也不注销，每次点击都注册一遍
+        # 会让闭包越积越多、同一次响应被处理 N 遍（原来 `_test_connection` 就是
+        # 这么写的，点几次「测试连接」就多几份）。
+        self.app.ui.on("cache_evicted", self._on_cache_evicted)
+        self.app.ui.on("settings_test_ok", self._on_test_ok)
+        self.app.ui.on("settings_test_err", self._on_test_err)
+
+        # ---- 并发数（backlog #19）
+        ttk.Label(g5, text="缩略图并发").grid(row=2, column=0, sticky="w", padx=10,
+                                              pady=(0, 4))
+        self.var_workers_thumb = tk.IntVar(value=6)
+        ttk.Spinbox(g5, from_=1, to=16, increment=1, width=8,
+                    textvariable=self.var_workers_thumb).grid(
+            row=2, column=1, sticky="w", pady=(0, 4), padx=(0, 10))
+        ttk.Label(g5, text="界面后台线程").grid(row=3, column=0, sticky="w", padx=10,
+                                                pady=(0, 4))
+        self.var_workers_ui = tk.IntVar(value=8)
+        ttk.Spinbox(g5, from_=2, to=32, increment=1, width=8,
+                    textvariable=self.var_workers_ui).grid(
+            row=3, column=1, sticky="w", pady=(0, 4), padx=(0, 10))
+        ttk.Label(g5, text="默认值对多数网络环境已经合适。**调大「界面后台线程」要小心**"
+                           "（它的每个任务都可能解码图片）；这一项改了要重启程序生效。",
+                  style="Hint.TLabel", wraplength=700, justify="left").grid(
+            row=4, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 10))
+
         ttk.Label(g5, text="配置文件").grid(row=1, column=0, sticky="w", padx=10, pady=(0, 8))
         path_box = ttk.Frame(g5, style="TFrame")
         path_box.grid(row=1, column=1, sticky="ew", pady=(0, 8))
@@ -259,7 +321,7 @@ class SettingsTab(ttk.Frame):
 
         # ---------------------------------------------------- 底部按钮
         bar = ttk.Frame(holder, style="TFrame")
-        bar.grid(row=5, column=0, sticky="ew", padx=14, pady=16)
+        bar.grid(row=6, column=0, sticky="ew", padx=14, pady=16)
         ttk.Button(bar, text="保存设置", style="Accent.TButton",
                    command=self.save_to_config).pack(side="left")
         ttk.Button(bar, text="恢复默认", command=self._reset).pack(side="left", padx=8)
@@ -303,10 +365,13 @@ class SettingsTab(ttk.Frame):
         self.var_theme.set(THEME_MODES.get(cfg.get("theme") or "auto",
                                            THEME_MODES["auto"]))
         self.var_nsfw.set(bool(cfg.get("nsfw")))
+        self.var_offline_fallback.set(bool(cfg.get("offline_fallback")))
         self.var_apikey.set(cfg.get("api_key") or "")
         # 走 as_int：配置里的值可能是手改坏的（比如 "200MB"），
         # 这里直接 int() 的话抛在 App 初始化路径上，程序直接起不来
         self.var_cache_mb.set(as_int(cfg.get("thumb_cache_mb") or 200, 200))
+        self.var_workers_thumb.set(as_int(cfg.get("workers_thumb") or 6, 6))
+        self.var_workers_ui.set(as_int(cfg.get("workers_ui") or 8, 8))
 
         mode = cfg.get("proxy_mode") or "auto"
         self.var_proxy_mode.set({"auto": "自动跟随系统代理", "off": "不使用代理",
@@ -348,7 +413,23 @@ class SettingsTab(ttk.Frame):
             ):
                 return
 
+        # 缓存上限：`ttk.Spinbox` **不拦键盘输入**，空串 / "abc" / "200MB" 都会让
+        # `IntVar.get()` 抛 `TclError`。而这个值是在 `cfg.update(...)` 的
+        # **参数求值阶段**读的——异常一抛，后面的 `cfg.save()` 根本不执行：
+        # 用户点了「保存设置」，既没有「已保存 ✓」也没有任何提示，同一屏里改的
+        # 其它设置一起丢。原来的 `or 200` 兜不住，因为 `.get()` 先炸。
+        try:
+            cache_raw: Any = self.var_cache_mb.get()
+        except tk.TclError:
+            cache_raw = None
+        cache_mb = as_int(cache_raw, 200)
+
         new_keyword = self.var_keyword.get().strip()
+
+        # 偏好参数先校验：不合法就在这里停下，不要把其它设置写一半再弹错。
+        # （开关本身不在这里，它在面板里点一下就已经落盘了。）
+        if not self.prefs_panel.save_to_config():
+            return
 
         cfg.update(
             save_dir=str(save_dir),
@@ -363,13 +444,22 @@ class SettingsTab(ttk.Frame):
             fill_mode=FILL_LABEL_TO_KEY.get(self.var_fill.get(), "fill"),
             theme=THEME_LABEL_TO_KEY.get(self.var_theme.get(), "auto"),
             nsfw=bool(self.var_nsfw.get()),
+            offline_fallback=bool(self.var_offline_fallback.get()),
             api_key=self.var_apikey.get().strip(),
-            thumb_cache_mb=int(self.var_cache_mb.get() or 200),
+            thumb_cache_mb=cache_mb,
+            workers_thumb=as_int(self._safe_var(self.var_workers_thumb), 6),
+            workers_ui=as_int(self._safe_var(self.var_workers_ui), 8),
             proxy_mode={"自动跟随系统代理": "auto", "不使用代理": "off",
                         "手动指定": "manual"}.get(self.var_proxy_mode.get(), "auto"),
             proxy_url=self.var_proxy_url.get().strip(),
         )
         cfg.save()
+        # 把夹紧/纠错后的值回写到控件上：用户输入了 "abc" 时能立刻看见它变成了
+        # 200，而不是以为自己的输入被接受了。
+        try:
+            self.var_cache_mb.set(cache_mb)
+        except tk.TclError:
+            pass
 
         # 把「默认关键词」同步给搜索页的输入框。要不要覆盖由搜索页自己判断：
         # 只有在框里是空的、或还停在上一版默认值上时才写进去，
@@ -381,8 +471,14 @@ class SettingsTab(ttk.Frame):
             except Exception as exc:  # noqa: BLE001
                 log.warning("同步默认关键词到搜索页失败：%s", exc)
 
-        evict_cache(cfg.get("thumb_cache_mb"))
-        self._refresh_cache_label()
+        # 清缓存会 glob 整个缓存目录并逐文件 stat——缓存攒到几百 MB 时是实打实的
+        # 一次卡顿（历史第 6 条就是为这个把同一调用挪进工作线程的，这里当初漏了）。
+        # `evict_err` 的处理器注册在搜索页、`cache_evicted` 在本页，事件总线是全局的。
+        self.app.ui.run_bg(lambda: evict_cache(cfg.get("thumb_cache_mb")),
+                           on_ok="cache_evicted", on_error="evict_err")
+        self._refresh_cache_label()      # 先按当前值刷一次，清理完由回调再刷
+        # 偏好面板上的参数框要跟着回显（保存时可能被夹紧了）
+        self.prefs_panel.refresh()
         self.lbl_saved.configure(text="已保存 ✓")
         # 2.5 秒后把"已保存 ✓"清掉。先取消上一次的：连点两次保存时不会两个定时器
         # 叠着，关窗时也能干净地取消（见 cancel_pending_timers）。
@@ -409,6 +505,8 @@ class SettingsTab(ttk.Frame):
             return migrate_wallpapers(
                 old_dir, new_dir, self.app.store,
                 on_progress=lambda text: self.ui.post("stage", text),
+                on_count=lambda done, total: self.ui.post("migrate_progress",
+                                                          done, total),
             )
 
         self.app.set_status(f"保存目录已改，正在迁移 {len(pending)} 个已下载文件 …")
@@ -458,6 +556,13 @@ class SettingsTab(ttk.Frame):
         elif done:
             self.app.set_status(f"已迁移 {done} 个文件到新目录", "ok")
 
+    def _on_migrate_progress(self, done: int, total: int) -> None:
+        """迁移进度（#24）：把 done/total 喂给状态栏的进度条。"""
+        try:
+            self.app.set_progress(done / total if total > 0 else None)
+        except Exception as exc:      # noqa: BLE001 - 进度只是装饰
+            log.debug("更新迁移进度失败：%s", exc)
+
     def _on_migrate_err(self, exc: Exception) -> None:
         self.app.set_progress(None)
         log.error("目录迁移失败：%s", exc)
@@ -476,10 +581,39 @@ class SettingsTab(ttk.Frame):
         self.cfg.reset()
         self.cfg.save()
         self.load_from_config()
+        # 偏好面板上不少控件不读 var_*，得单独刷一次
+        self.prefs_panel.refresh()
         self.lbl_saved.configure(text="已恢复默认 ✓")
         self.app.set_status("设置已恢复默认", "ok")
 
     # ================================================================= 交互
+    def _safe_var(self, var: tk.Variable) -> Any:
+        """读一个 Spinbox / IntVar 的值，读不出来回 None。
+
+        `ttk.Spinbox` **不拦键盘输入**：空串 / "abc" 都会让 `IntVar.get()` 抛
+        `TclError`。而这个值是在 `cfg.update(...)` 的**参数求值阶段**读的——
+        异常一抛，后面的 `cfg.save()` 根本不执行（同一个坑在缓存上限那里踩过）。
+        """
+        try:
+            return var.get()
+        except tk.TclError:
+            return None
+
+    def _add_keyword(self, word: str) -> None:
+        """把候选词追加进「默认关键词」输入框（N17）。
+
+        **追加而不是覆盖**：`default_keyword` 支持逗号分隔的多个词，
+        「随机换一张」每次从里面随机挑一个。连点几个就是"我想要这几类"。
+        已经有这个词就跳过，免得点两下变成 `nature, nature`。
+        """
+        current = self.var_keyword.get().strip()
+        items = [x.strip() for x in current.replace("，", ",").split(",") if x.strip()]
+        if word in items:
+            self.app.set_status(f"「{word}」已经在列表里了")
+            return
+        items.append(word)
+        self.var_keyword.set(", ".join(items))
+
     def _pick_dir(self) -> None:
         current = self.var_save_dir.get().strip()
         chosen = filedialog.askdirectory(
@@ -526,24 +660,32 @@ class SettingsTab(ttk.Frame):
         # 先落盘再测，保证用的是界面上当前的设置
         self.save_to_config()
         self.lbl_proxy_info.configure(text="正在测试…")
+        # 处理器在 _build 里注册过一次了（见那里的注释），这里只投任务
+        self.app.ui.run_bg(self._test_job,
+                           on_ok="settings_test_ok", on_error="settings_test_err")
 
-        def _job() -> str:
-            client = self.app.client
-            proxies = resolve_proxies(self.cfg)
-            result = client.search(keyword="nature", page=1)
-            total = (result.get("meta") or {}).get("total")
-            return f"连接正常：{total} 条结果，代理={proxies or '直连'}"
+    def _test_job(self) -> str:
+        """在工作线程里跑，**不能碰任何控件**。"""
+        client = self.app.client
+        proxies = resolve_proxies(self.cfg)
+        result = client.search(keyword="nature", page=1)
+        total = (result.get("meta") or {}).get("total")
+        return f"连接正常：{total} 条结果，代理={proxies or '直连'}"
 
-        def _ok(text: str) -> None:
-            self.lbl_proxy_info.configure(text=text)
+    def _on_test_ok(self, text: str) -> None:
+        self.lbl_proxy_info.configure(text=text)
 
-        def _err(exc: Exception) -> None:
-            msg = exc.message if isinstance(exc, WallpaperError) else str(exc)
-            self.lbl_proxy_info.configure(text=f"连接失败：{msg}")
+    def _on_test_err(self, exc: Exception) -> None:
+        msg = exc.message if isinstance(exc, WallpaperError) else str(exc)
+        self.lbl_proxy_info.configure(text=f"连接失败：{msg}")
 
-        self.app.ui.run_bg(_job, on_ok="__settings_ok", on_error="__settings_err")
-        self.app.ui.on("__settings_ok", _ok)
-        self.app.ui.on("__settings_err", _err)
+    def _on_cache_evicted(self, _freed: Any = None) -> None:
+        """后台清理缓存跑完了，回来刷一下「已用 X MB」。
+
+        清理是丢给工作线程的（见 `save_to_config`），所以标签必须等它回来再刷，
+        否则显示的永远是清理前的大小。
+        """
+        self._refresh_cache_label()
 
     def _clear_cache(self) -> None:
         clear_cache()

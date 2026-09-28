@@ -22,6 +22,7 @@ import tkinter as tk
 import webbrowser
 from collections import OrderedDict
 from collections.abc import Callable
+from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Any
 
@@ -72,7 +73,24 @@ def decode_bytes_obj(data: bytes) -> tuple[Image.Image, bool]:
 
     必须在线程里调用：`load()` 是纯 CPU 活。
     """
-    img = Image.open(io.BytesIO(data))
+    return _clamp_pixels(Image.open(io.BytesIO(data)))
+
+
+def decode_file_obj(path: Any) -> tuple[Image.Image, bool]:
+    """从**本地文件**解码，像素上限处理和 `decode_bytes_obj` 完全一致。纯函数。
+
+    存在的理由：要看的那张图很可能早就下载到本地了（用户在图库里翻自己的图），
+    这时候不该再从网上拉一遍 10–30MB（见 docs/fixed-defects.md D10）。
+    """
+    return _clamp_pixels(Image.open(path))
+
+
+def _clamp_pixels(img: Image.Image) -> tuple[Image.Image, bool]:
+    """按 `FULL_PREVIEW_MAX_PIXELS` 缩小解码结果。返回 (图, 是否被缩过)。
+
+    两条解码路径（网络 / 本地文件）共用这一份——分头写迟早会不一致，
+    而这类"内存上限"的不一致是要等到用户机器爆内存才发现的。
+    """
     w, h = img.size
     over = w * h > FULL_PREVIEW_MAX_PIXELS
     if over:
@@ -101,13 +119,17 @@ class PreviewPane(ttk.Frame):
 
     def __init__(self, master: tk.Misc, app: Any, *,
                  on_apply: Callable[[], None],
-                 on_download: Callable[[], None]) -> None:
+                 on_download: Callable[[], None],
+                 on_rate: Callable[[str], None] | None = None) -> None:
         super().__init__(master, style="Panel.TFrame")
         self.app = app
         self.pal = app.pal
         self.ui = app.ui
         self._on_apply = on_apply
         self._on_download = on_download
+        # 快捷评分（"like" / "dislike"）。真正常用的是缩略图右键，这里这两个按钮
+        # 是为了让这个功能**被发现**——只藏在右键菜单里的功能等于没有。
+        self._on_rate = on_rate
 
         # 当前展示的是哪一张（弹出大图的副标题、"已下载"标签都靠它判断）
         self._iid: str = ""
@@ -153,6 +175,22 @@ class PreviewPane(ttk.Frame):
         self.btn_download = ttk.Button(btns, text="仅下载到保存目录",
                                        command=self._on_download, state="disabled")
         self.btn_download.pack(fill="x", pady=(6, 0))
+
+        # 快捷评分：一键记一条，不弹窗、不下载（见 docs/fixed-defects.md 的 N7）。
+        # 放这儿而不是塞进打分窗，是因为**样本量才是打分系统的瓶颈**。
+        rate_row = ttk.Frame(btns, style="Panel.TFrame")
+        rate_row.pack(fill="x", pady=(6, 0))
+        self.btn_like = ttk.Button(rate_row, text="♥ 喜欢", width=8,
+                                   command=lambda: self._emit_rate("like"),
+                                   state="disabled")
+        self.btn_like.pack(side="left")
+        self.btn_dislike = ttk.Button(rate_row, text="✗ 不喜欢", width=9,
+                                      command=lambda: self._emit_rate("dislike"),
+                                      state="disabled")
+        self.btn_dislike.pack(side="left", padx=(6, 0))
+        self.lbl_rated = ttk.Label(rate_row, text="", style="PanelMuted.TLabel",
+                                   font=theme.font(8))
+        self.lbl_rated.pack(side="left", padx=(8, 0))
 
         self.lbl_selected = ttk.Label(self, text="", style="PanelMuted.TLabel",
                                       font=theme.font(8), wraplength=380,
@@ -226,8 +264,12 @@ class PreviewPane(ttk.Frame):
         self.lbl_selected.configure(
             text=f"已下载：{downloaded_name}" if downloaded_name else "")
         state = "normal" if iid else "disabled"
-        for btn in (self.btn_apply, self.btn_download, self.btn_popout):
+        for btn in (self.btn_apply, self.btn_download, self.btn_popout,
+                    self.btn_like, self.btn_dislike):
             btn.configure(state=state)
+        # 换了一张图 → "已标记"的显示要清掉（调用方紧接着会用 `set_rated()` 补上
+        # 这张的真实状态，见 `search_tab.select_item`）。
+        self.lbl_rated.configure(text="")
 
         # 先用 thumbs.large 立刻出图，再在后台把原图换上来
         thumb_url = ((item.get("thumbs") or {}).get("large")
@@ -238,10 +280,15 @@ class PreviewPane(ttk.Frame):
         self._schedule_full(item)
 
     def mark_downloaded(self, iid: str, filename: str) -> None:
-        """下载完成后更新"已下载："标签。只对当前正在展示的那张生效。"""
+        """更新"已下载："标签。只对当前正在展示的那张生效。
+
+        传空文件名表示**撤销**这个标记（「换回上一张」把刚下的那张丢掉时用）——
+        写成 `已下载：` 后面空着会像个渲染 bug，所以干脆整行清掉。
+        """
         if not self._iid or str(iid) != self._iid:
             return
-        self.lbl_selected.configure(text=f"已下载：{filename}")
+        self.lbl_selected.configure(
+            text=f"已下载：{filename}" if filename else "")
 
     def has_full_image(self, iid: str) -> bool:
         """原图解码好了没。给"等原图就绪再截图/再断言"这类用途。"""
@@ -261,9 +308,36 @@ class PreviewPane(ttk.Frame):
         self.lbl_link.configure(text="")
         self.lbl_selected.configure(text="")
         self.lbl_zoom.configure(text="")
+        self.lbl_rated.configure(text="")
         self.set_quality(QUALITY_HINT)
-        for btn in (self.btn_apply, self.btn_download, self.btn_popout):
+        for btn in (self.btn_apply, self.btn_download, self.btn_popout,
+                    self.btn_like, self.btn_dislike):
             btn.configure(state="disabled")
+
+    def _emit_rate(self, kind: str) -> None:
+        """把"喜欢 / 不喜欢"交给搜索页去落库（这里不认识偏好层）。"""
+        if self._on_rate is None or not self._iid:
+            return
+        self._on_rate(kind)
+
+    def set_rated(self, score: float | None) -> None:
+        """显示"这张已经标过了"，并把两个快捷评分按钮置灰。
+
+        `score=None` 表示还没标过（恢复可用）。**必须在 `show_item()` 之后调**——
+        那个方法会把按钮统一恢复成可用状态。
+        """
+        try:
+            if score is None:
+                self.lbl_rated.configure(text="")
+                state = "normal" if self._iid else "disabled"
+                self.btn_like.configure(state=state)
+                self.btn_dislike.configure(state=state)
+            else:
+                self.lbl_rated.configure(text=f"已标记 {score:g} 分")
+                self.btn_like.configure(state="disabled")
+                self.btn_dislike.configure(state="disabled")
+        except tk.TclError:
+            pass
 
     def cancel_pending_timers(self) -> None:
         """取消还没到点的那次原图加载。
@@ -304,6 +378,20 @@ class PreviewPane(ttk.Frame):
         url = str(item.get("path") or "")
         if not iid or not url:
             return
+
+        local = self._local_file(iid)
+        if local is not None:
+            # 这张图已经下载到本地了（用户在图库里翻自己的图）→ 直接读文件，
+            # **一个字节的网络请求都不发**。省下的是 10–30MB 流量和一整轮等待。
+            self.set_quality("正在读取本地文件…")
+
+            def _job_local() -> tuple[str, Image.Image, bool]:
+                return (iid, *decode_file_obj(local))
+
+            self.ui.run_bg(_job_local, on_ok="preview_full",
+                           on_error="preview_full_err")
+            return
+
         size = int(item.get("file_size") or 0)
         if size > FULL_PREVIEW_MAX_BYTES:
             self.set_quality(f"原图 {size / 1024 / 1024:.0f} MB，过大未加载")
@@ -324,6 +412,19 @@ class PreviewPane(ttk.Frame):
             return (iid, *decode_bytes_obj(data))
 
         self.ui.run_bg(_job, on_ok="preview_full", on_error="preview_full_err")
+
+    def _local_file(self, iid: str) -> Path | None:
+        """这张图本地已经有文件吗（下载过、且文件还在）。
+
+        读不到就返回 None（当作"没有"）——这是纯优化，不该因为查一次图库
+        失败就把预览整个卡住。
+        """
+        try:
+            from ..store import get_store
+            return get_store().existing_file(iid)
+        except Exception as exc:      # noqa: BLE001
+            log.debug("查询本地文件失败 %s：%s", iid, exc)
+            return None
 
     def _thumb_job(self, iid: str, url: str) -> Callable[[], tuple[str, Image.Image]]:
         """返回一个给工作线程用的闭包。

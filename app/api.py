@@ -4,7 +4,6 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import urlparse
 
 import requests
 
@@ -22,6 +21,19 @@ REQUEST_TIMEOUT = (CONNECT_TIMEOUT, READ_TIMEOUT)
 MAX_RETRY = 3                  # 连接类错误重试次数
 BACKOFF = (1, 2, 4)            # 指数退避秒数
 RATE_LIMIT_FALLBACK_WAIT = 10  # 429 且没给 Retry-After 时的等待秒数
+
+# 上游整体不可用时，5xx 返回的不是 API 的 JSON，而是一张 HTML 错误页。
+# 认出来就**立刻放弃重试**：这类故障不会在几秒内自愈，重试只会让用户白等、
+# 顺带给已经出问题的对方服务器再添一把压力。
+STATUS_URL = "https://wallhaven.cc/status"
+_UPSTREAM_PAGE_MARKERS = (
+    "service temporarily unavailable",
+    "taking a little nap",                       # wallhaven 官方维护页原话
+    "experiencing an issue with our server",     # 同上
+    "challenge-platform",                        # Cloudflare 挑战页
+    "just a moment",
+)
+_HTML_PREFIXES = ("<!doctype", "<html", "<?xml")
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -73,6 +85,23 @@ class AuthError(WallpaperError):
 class ServerError(WallpaperError):
     kind = "server"
     title = "服务端错误"
+
+
+class ServiceMaintenance(ServerError):
+    """wallhaven 整体不可用：维护 / 服务器故障 / 防护层拦截。
+
+    单独成一个类，是因为它和「某次请求恰好撞上 500」性质完全不同：
+    这是**上游整体挂了**，重试、换页码、换关键词都不会好。必须立刻停下来
+    并把话说清楚——否则用户只会看到一句「服务端错误（HTTP 503）」，
+    然后跑去反复检查自己的网络和代理，白折腾半天。
+
+    实测 2026-09-20：wallhaven 整站宕机，`/` `/search` `/status` 都返回
+    官方维护页（HTTP 200），而 `/api/v1/*` 统一返回 503 + Cloudflare 错误页。
+    换 UA、换请求头、换出口 IP（含第三方服务器代抓）全都是 503 —— 与本机无关。
+    """
+
+    kind = "maintenance"
+    title = "wallhaven 服务器故障"
 
 
 class ParseError(WallpaperError):
@@ -224,6 +253,28 @@ class WallhavenClient:
                    on_wait: Callable[[float, str], None] | None = None) -> dict[str, Any]:
         return self._get_json(params or {}, url=url, on_wait=on_wait)
 
+    def fetch_detail(self, image_id: str,
+                     on_wait: Callable[[float, str], None] | None = None,
+                     ) -> dict[str, Any]:
+        """按 id 查单张图的详情，返回 data 字典。
+
+        存在的唯一理由：**搜索接口不返回 tags**（实测确认），只有详情接口有。
+        所以偏好学习需要的那几个 tag 只能这样单独取一次。
+
+        成本：多一次请求（本地 0.6s 节流 + 实测约 0.3s 往返），配额从"每次随机
+        1 次请求"变成 2 次，在 45 次/分钟的限流下仍然安全。**但绝不要对一批
+        候选图循环调用**——24 张图就是 24 次请求，必然触发限流。
+        """
+        iid = str(image_id or "").strip()
+        if not iid:
+            raise WallpaperError("没有图片 id，无法查询详情")
+        payload = self._get_json({}, url=f"{WALLPAPER_API}/{iid}", on_wait=on_wait)
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise ParseError("wallhaven 返回的数据结构不符合预期（data 不是对象）",
+                             detail=str(payload)[:300])
+        return data
+
     # -------------------------------------------------------------- 内部
     def _throttle(self) -> None:
         gap = time.monotonic() - self._last_request_at
@@ -234,14 +285,19 @@ class WallhavenClient:
                   on_wait: Callable[[float, str], None] | None = None) -> dict[str, Any]:
         proxies = resolve_proxies(self.cfg)
         last_error: WallpaperError | None = None
+        # 上一轮是不是**已经自己等过**了（429 会读 Retry-After 并 sleep）。
+        # 设了它就不再走循环开头的退避——否则会白多等一个 BACKOFF，
+        # 而且 `on_wait` 会连发两次、状态栏上后一条把前一条盖掉（文案还自相矛盾）。
+        skip_backoff = False
 
         for attempt in range(MAX_RETRY + 1):
-            if attempt > 0:
+            if attempt > 0 and not skip_backoff:
                 wait = BACKOFF[min(attempt - 1, len(BACKOFF) - 1)]
                 if on_wait:
                     on_wait(wait, last_error.message if last_error else "")
                 log.info("第 %d 次重试，等待 %ss（上一次：%s）", attempt, wait, last_error)
                 time.sleep(wait)
+            skip_backoff = False
 
             self._throttle()
             try:
@@ -319,14 +375,50 @@ class WallhavenClient:
                     if on_wait:
                         on_wait(retry_after, last_error.message)
                     time.sleep(retry_after)
+                    # 已经等过、也通知过了。设上标志让循环开头跳过退避，
+                    # 否则会再等一个 BACKOFF，状态栏还会被第二条通知盖掉。
+                    skip_backoff = True
                     continue
                 if 500 <= status < 600:
-                    last_error = ServerError(f"wallhaven 服务端错误（HTTP {status}）")
+                    body = resp.text or ""
+                    if _looks_like_upstream_page(body):
+                        # 上游整体不可用。**立刻抛出不重试**：这不是"再试一次
+                        # 就好了"的抖动，继续退避重试只会把 36 秒的白等拉满。
+                        raise ServiceMaintenance(
+                            f"wallhaven 官方服务器当前不可用（HTTP {status}，"
+                            "返回的是网页错误页而不是 API 数据）。"
+                            "这通常是对方在维护或出现故障，与你的网络、代理和设置无关。"
+                            f"稍后重试即可，进展见 {STATUS_URL}",
+                            detail=_body_snippet(body),
+                        )
+                    last_error = ServerError(f"wallhaven 服务端错误（HTTP {status}）",
+                                             detail=_body_snippet(body))
                 else:
                     raise WallpaperError(f"wallhaven 返回了未预期的状态码 HTTP {status}",
-                                         detail=resp.text[:200])
+                                         detail=_body_snippet(resp.text))
 
         raise last_error or WallpaperError("请求失败，且没有可用的错误信息")
+
+
+def _looks_like_upstream_page(text: str) -> bool:
+    """响应体像不像上游的 HTML 错误页（而不是 API 的 JSON）。
+
+    两种情况都算：整体以 HTML 开头（`<!DOCTYPE` / `<html`），或正文里出现了
+    维护页 / Cloudflare 挑战页的特征串。**宁松勿严**——误判成"上游挂了"只是
+    少重试几次并换一句更准的提示；漏判则会让用户对着"503"猜半天。
+    """
+    if not text:
+        return False
+    head = text.lstrip()[:120].lower()
+    if head.startswith(_HTML_PREFIXES):
+        return True
+    low = text[:2000].lower()
+    return any(marker in low for marker in _UPSTREAM_PAGE_MARKERS)
+
+
+def _body_snippet(text: str, limit: int = 200) -> str:
+    """把响应体压成一行，塞进 detail 里供排查。"""
+    return " ".join((text or "").split())[:limit]
 
 
 def _retry_after_seconds(resp: requests.Response) -> int:
@@ -337,10 +429,3 @@ def _retry_after_seconds(resp: requests.Response) -> int:
         except (TypeError, ValueError):
             pass
     return RATE_LIMIT_FALLBACK_WAIT
-
-
-def _host(url: str) -> str:
-    try:
-        return urlparse(url).netloc
-    except ValueError:
-        return url

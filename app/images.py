@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import os
 import shutil
 import threading
-import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -27,8 +27,12 @@ from .logsetup import get_logger
 
 log = get_logger("images")
 
-THUMB_WORKERS = 6        # 缩略图并发
-ORIGINAL_WORKERS = 3     # 原图并发（大文件，别太贪）
+# 缩略图并发的**默认值**。实际值取配置 `workers_thumb`（backlog #19）。
+#
+# 注意这里原来还有个 `ORIGINAL_WORKERS = 3`——它唯一的消费者 `download_many`
+# 早就作为死代码删掉了（历史第 7 条），常量却留到现在。2026-09-24 一并删除：
+# **没有调用方就不留代码**，常量也一样。
+THUMB_WORKERS = 6
 CHUNK = 64 * 1024
 EVICT_TARGET_RATIO = 0.9  # 清理到上限的 90%
 
@@ -41,9 +45,49 @@ class DownloadAborted(Exception):
     """
 
 
+class PermanentDownloadError(WallpaperError):
+    """**重试也没用**的下载失败（HTTP 4xx）。
+
+    单独一个类是为了让 `download_to_file()` 知道该不该清掉 `.part`：
+    4xx 说明这张图不存在 / 被删 / 没权限，断点永远不会被续上（下次还是同样的
+    4xx），留着只是占地方；而 5xx / 网络抖动是**暂时的**，那才值得留着续传。
+
+    `kind` 取 `notfound`，于是 `service.UPSTREAM_DOWN_KINDS` 不会命中它——
+    "这张图 404 了"该换一张重试，而不是判定"上游整体挂了"立刻收手。
+    """
+
+    kind = "notfound"
+    title = "资源不存在"
+
+
+def _check_image_type(resp: requests.Response, url: str) -> None:
+    """`Content-Type` 必须像图片。**没有这个头就不管** —— 有些 CDN / 反代
+    就是不返回它，那种响应得照收（不能因为缺个头就把正常图片拒了）。
+
+    为什么单独拆出来：**两条下载路径都要查**。`get_bytes`（缩略图 / 预览）和
+    `download_to_file`（原图）是分开实现的，只给其中一条加校验的话，另一条照样
+    会把维护页存成 `.jpg` —— 而原图那条的症状正是"设为壁纸时打不开"。
+    """
+    ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    if ctype and not ctype.startswith("image/"):
+        raise WallpaperError(
+            f"下载到的不是图片（Content-Type: {ctype}）——"
+            f"多半是上游故障时返回的网页。{_short(url)}"
+        )
+
+
 def _check_status(resp: requests.Response, url: str) -> None:
+    """状态码必须是 200，而且**返回的得真是图片**。
+
+    只验状态码不够：上游出故障时会返回 **HTTP 200 的 HTML 维护页**
+    （`api.py` 里记着实测——2026-09-20 wallhaven 整站宕机，`/` 返回的就是
+    200 的"taking a little nap"页面）。那种响应会被当图片存盘：设为壁纸时
+    打不开，而且这张图此后会被当成"已有本地文件"复用；缩略图那边更黏，
+    一次污染就永远命中缓存、永远解码失败。
+    """
     if resp.status_code != 200:
         raise WallpaperError(f"下载图片失败：HTTP {resp.status_code}（{_short(url)}）")
+    _check_image_type(resp, url)
 
 
 class Downloader:
@@ -157,6 +201,12 @@ class Downloader:
                 raise WallpaperError("下载到的文件是空的")
             os.replace(part, dest)
             return dest
+        except PermanentDownloadError:
+            # 4xx：永久性错误，断点留着没用，清掉（见 docs/fixed-defects.md D15）。
+            # 这一支必须在 `except OSError` 之前——WallpaperError 不是 OSError，
+            # 但放在前面读起来更清楚："先处理明确知道该怎么办的"。
+            _safe_unlink(part)
+            raise
         except DiskError as exc:
             # 写盘出错多半是"没空间了"，留着那半截只会占地方
             _safe_unlink(part)
@@ -169,7 +219,7 @@ class Downloader:
         except OSError as exc:
             _safe_unlink(part)
             raise DiskError(f"写入文件失败：{dest}（{exc.strerror or exc}）") from exc
-        # WallpaperError（含 HTTP 状态异常）往上抛，.part 留着——
+        # 其余 WallpaperError（含 5xx / 维护页）往上抛，.part 留着——
         # 5xx 之类的服务端故障是暂时的，等它好了还能接着下。
 
     def _fetch_to_part(
@@ -208,9 +258,23 @@ class Downloader:
                     # 不能把新数据追加到旧数据后面。
                     start = 0
                     _safe_unlink(part)
+                elif 400 <= resp.status_code < 500:
+                    # 4xx 是**永久性**的（这张图被删了 / 没权限）。用专门的类型
+                    # 抛出去，让 `download_to_file()` 顺手清掉 `.part`——断点
+                    # 永远续不上，留着只占地方（见 docs/fixed-defects.md D15）。
+                    raise PermanentDownloadError(
+                        f"下载原图失败：HTTP {resp.status_code}（{_short(url)}）")
                 else:
                     raise WallpaperError(
                         f"下载原图失败：HTTP {resp.status_code}（{_short(url)}）")
+
+                # 状态码对了还不够。**这条路径原来漏了这一步**：上游故障时返回的是
+                # **HTTP 200 的 HTML 维护页**，不查 `Content-Type` 的话那段网页会被
+                # 写进 `.part`、再 `os.replace` 成 `.jpg` —— 设为壁纸时打不开，而且
+                # 此后会被当成"已有本地文件"复用，重启也不好。
+                # 放在 `open(part, ...)` **之前**，所以一个字节的网页都不会落盘。
+                # （206 也要查：续传时服务器同样可能改吐网页。）
+                _check_image_type(resp, url)
 
                 total = _expected_total(resp, start)
                 done = start
@@ -234,14 +298,21 @@ def thumb_cache_path(image_id: str) -> Path:
 
 def _deliver(iid: str, path: Path, decode: Callable[[Path], Any] | None,
              on_done: Callable[..., None]) -> None:
-    """把一张缩略图交给回调。有 decode 就先在工作线程里解码/缩放。"""
+    """把一张缩略图交给回调。有 decode 就先在工作线程里解码/缩放。
+
+    解码失败时**把缓存文件删掉**。缓存命中判定只看"文件存在且非空"，
+    所以一张坏图（历史上被 200 的 HTML 维护页污染过、或者磁盘写坏了）如果留在
+    原地，之后每次翻到这页都会命中它、每次解码失败——用户看到的是一个永远空着的
+    格子，重启程序也不好。删掉它，下次自然会重新下载。
+    """
     if decode is None:
         on_done(iid, path, None)
         return
     try:
         on_done(iid, decode(path), None)
     except Exception as exc:  # noqa: BLE001 - 单张解码失败不该拖垮整批
-        log.warning("缩略图解码失败 %s：%s", iid, exc)
+        log.warning("缩略图解码失败 %s（已丢弃缓存文件，下次会重下）：%s", iid, exc)
+        _safe_unlink(path)
         on_done(iid, None, exc)
 
 
@@ -249,7 +320,7 @@ def fetch_thumbs(
     items: Iterable[dict[str, Any]],
     downloader: Downloader,
     on_done: Callable[..., None],
-    workers: int = THUMB_WORKERS,
+    workers: int | None = None,
     decode: Callable[[Path], Any] | None = None,
 ) -> None:
     """并发下载一批缩略图，每张完成就回调一次。
@@ -267,6 +338,9 @@ def fetch_thumbs(
     也就 200ms 上下，而界面全程不卡、图是一张张"流"出来的。把解码塞进池子里能
     再快一点，但会让下载线程同时干 CPU 活，收益不值这个复杂度。
     """
+    if workers is None:
+        # 每次现取配置：设置页改完并发数不该要求重启（backlog #19）。
+        workers = as_int(get_config().get("workers_thumb"), THUMB_WORKERS)
     ensure_dirs()
     cached: list[tuple[str, Path]] = []
     todo: list[tuple[str, str, Path]] = []
@@ -309,14 +383,33 @@ def fetch_thumbs(
                 _deliver(iid, path, decode, on_done)
 
 
+def _cached_ok(path: Path) -> bool:
+    """磁盘上这份缩略图能不能直接用。
+
+    只看"存在且非空"。`stat()` 单拎出来是因为它自己会抛：`is_file()` 通过之后
+    文件仍可能被并发清理掉（`evict_cache` 跑在设置页的另一个线程里），
+    那时 `stat()` 就是一个没接住的 `FileNotFoundError`，整批缩略图陪葬。
+    """
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def _fetch_one_thumb(downloader: Downloader, image_id: str, url: str, path: Path) -> Path:
     data = downloader.get_bytes(url)
     if not data:
         raise WallpaperError("缩略图内容为空")
     ensure_dirs()
-    tmp = path.with_suffix(".jpg.part")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    # 用 `with_name` 追加后缀，不用 `with_suffix` —— 后者会把 id 里最后一个点
+    # 之后的部分当后缀换掉（`a.b.jpg` → `a.b.jpg.part` 只是碰巧对，`a.b` 就错了）。
+    tmp = path.with_name(path.name + ".part")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except OSError as exc:
+        _safe_unlink(tmp)
+        raise DiskError(f"写入缩略图缓存失败：{path}（{exc.strerror or exc}）") from exc
     return path
 
 
@@ -324,37 +417,56 @@ def evict_cache(max_mb: int | None = None) -> int:
     """把缓存压到上限以内，返回删除的文件数。"""
     # 注意不能用 `max_mb or 默认值`：0 是合法上限（清空缓存），会被当成假值
     limit_mb = (as_int(get_config().get("thumb_cache_mb") or 200, 200)
-                if max_mb is None else int(max_mb))
+                if max_mb is None else as_int(max_mb, 200))
     limit = max(0, limit_mb) * 1024 * 1024
+    # 一次 stat 把大小和 mtime 都取回来：分开取等于给每个文件两次抛异常的机会，
+    # 而且 `sort(key=...st_mtime)` 是在排序过程中调用，那里抛异常没有 try 可接。
+    entries: list[tuple[Path, int, float]] = []
     try:
-        files = [p for p in THUMB_CACHE_DIR.glob("*.jpg") if p.is_file()]
+        # `*.jpg*` 而不是 `*.jpg`：缩略图的临时文件叫 `<id>.jpg.part`
+        # （见 `_fetch_one_thumb`），`*.jpg` **匹配不到**它——下载中途被打断时
+        # 留下的半截文件永远不会被清掉，只能一直占地方（见 fixed-defects.md D14）。
+        #
+        # 正在写的那一份 `.part` mtime 很新，而下面按 mtime 升序删，
+        # 所以它天然排在最后，几乎不会被误删。
+        candidates = list(THUMB_CACHE_DIR.glob("*.jpg*"))
     except OSError:
         return 0
-    total = sum(p.stat().st_size for p in files)
+    for p in candidates:
+        try:
+            st = p.stat()
+        except OSError:
+            continue                      # 并发被删掉了，或者坏了，跳过就好
+        if not p.is_file():
+            continue
+        entries.append((p, st.st_size, st.st_mtime))
+
+    total = sum(size for _, size, _ in entries)
     if total <= limit:
         return 0
 
     target = int(limit * EVICT_TARGET_RATIO)
-    files.sort(key=lambda p: p.stat().st_mtime)
+    entries.sort(key=lambda e: e[2])
     removed = 0
-    for p in files:
+    for p, size, _ in entries:
         if total <= target:
             break
         try:
-            size = p.stat().st_size
             p.unlink()
-            total -= size
-            removed += 1
         except OSError:
-            continue
+            continue                      # 删不掉就不算它的体积
+        total -= size
+        removed += 1
     if removed:
         log.info("缩略图缓存清理：删除 %d 个文件，剩余 %.1f MB", removed, total / 1024 / 1024)
     return removed
 
 
 def cache_size_mb() -> float:
+    """缓存目录当前占用（MB）。**把 `.part` 半截文件也算进去**——
+    它们确实占着磁盘，不报的话"当前占用"和实际对不上（见 fixed-defects.md D14）。"""
     try:
-        return sum(p.stat().st_size for p in THUMB_CACHE_DIR.glob("*.jpg")
+        return sum(p.stat().st_size for p in THUMB_CACHE_DIR.glob("*.jpg*")
                    if p.is_file()) / 1024 / 1024
     except OSError:
         return 0.0
@@ -431,8 +543,18 @@ def _short(url: str, n: int = 60) -> str:
     return url if len(url) <= n else url[:n] + "…"
 
 
+_PROBE_SEQ = itertools.count()
+
+
 def _is_writable(folder: Path) -> bool:
-    probe = folder / f".wp_write_test_{int(time.time() * 1000)}"
+    """试着在目标目录里建一个空文件，能建就说明可写。
+
+    探针名带上 pid 和自增序号：只用毫秒时间戳的话，同一毫秒里两个线程（或者
+    两个进程）会撞同一个名字，后到的那个删掉前者正在用的探针，前一个线程就会
+    把 `unlink()` 的 `FileNotFoundError` 当成"目录不可写"，把一个完全正常的
+    目录判成只读。
+    """
+    probe = folder / f".wp_write_test_{os.getpid()}_{next(_PROBE_SEQ)}"
     try:
         probe.write_bytes(b"")
         probe.unlink()

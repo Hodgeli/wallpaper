@@ -1,12 +1,16 @@
 """业务服务层：下载壁纸、设为桌面、随机换一张。GUI 与 --random 共用。"""
 from __future__ import annotations
 
+import os
 import random
 import re
 import shutil
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:                     # 只为类型标注，运行时零开销
+    from .prefs import PrefsLike
 
 from .api import (
     WALLPAPER_API,
@@ -15,12 +19,18 @@ from .api import (
     WallhavenClient,
     WallpaperError,
 )
-from .config import FALLBACK_KEYWORDS, Config, get_config
+from .config import FALLBACK_KEYWORDS, Config, as_int, get_config
 from .images import Downloader, cleanup_empty_dirs
 from .logsetup import get_logger
 from .naming import guess_ext, target_path
 from .store import DownloadStore, get_store
-from .winwall import auto_resolution_text, set_wallpaper
+from .wallpaper_history import WallpaperHistory, get_history, same_path
+from .winwall import (
+    auto_resolution_text,
+    get_current_wallpaper,
+    move_to_recycle_bin,
+    set_wallpaper,
+)
 
 log = get_logger("service")
 
@@ -29,6 +39,21 @@ BytesCb = Callable[[int, int], None]
 
 # 「默认关键词」的分隔符：中英文逗号、顿号、分号、换行都认
 KEYWORD_SPLIT = re.compile(r"[,，、;；\r\n]")
+
+# 这些错误说明**上游整体不可用**，换个页码再搜一次不可能有不同结果。
+# 撞上就立刻停手，别再跑完剩下的尝试次数。
+#
+# 为什么必须停：`_get_json` 内部对可重试错误已经退避重试 3 次，
+# 外面这层再换 4 个页码，就是 4×4=16 次请求、累计约 36 秒才报错
+# （2026-09-20 wallhaven 宕机时日志实测：09:06:14 → 09:06:50）。
+# 对上游故障重试再多次也不会好，纯粹是让用户白等、还加重对方压力。
+UPSTREAM_DOWN_KINDS = frozenset({
+    "maintenance",   # wallhaven 官方服务器故障/维护
+    "server",        # 5xx
+    "network",       # 连不上 / DNS / 代理挂了
+    "timeout",       # 超时
+    "ratelimit",     # 被限流（内层已经按 Retry-After 睡过了）
+})
 
 
 # --------------------------------------------------------------------- 工具
@@ -57,21 +82,51 @@ def split_keywords(raw: Any) -> list[str]:
     return items
 
 
-def keyword_pool(cfg: Config) -> tuple[list[str], str]:
+def keyword_pool(cfg: Config, override: Any = None) -> tuple[list[str], str]:
     """返回 (候选关键词列表, 来源)。
 
-    来源 "config" 表示来自「默认关键词」配置；"fallback" 表示配置为空、
-    用的是内置分类列表。注意内置列表只在配置为空时兜底，不会被拆分配置影响。
+    来源有三种：
+      "override" —— 命令行 `--keyword` 临时指定的（只对这一次运行生效）
+      "config"   —— 设置页的「默认关键词」
+      "fallback" —— 配置为空，用内置分类列表
+
+    `override` 走**参数**，而不是去改全局单例的 `default_keyword`。
+    以前 `main.run_random()` 直接 `cfg.set(...)`，靠"这条路径上恰好没人调
+    `cfg.save()`"来保证临时值不落盘——那是个**隐式契约**，将来任何一处新增的
+    配置回写都会把临时关键词永久写进配置，而且不会报错
+    （见 docs/fixed-defects.md D6）。
     """
+    items = split_keywords(override) if override else []
+    if items:
+        return items, "override"
     items = split_keywords(cfg.get("default_keyword"))
     if items:
         return items, "config"
     return list(FALLBACK_KEYWORDS), "fallback"
 
 
-def pick_keyword(cfg: Config) -> tuple[str, str, int]:
-    """从候选里随机挑一个关键词。返回 (关键词, 来源, 候选总数)。"""
-    pool, source = keyword_pool(cfg)
+def pick_keyword(cfg: Config, prefs: PrefsLike | None = None,
+                 override: Any = None) -> tuple[str, str, int]:
+    """从候选里随机挑一个关键词。返回 (关键词, 来源, 候选总数)。
+
+    有偏好数据时走 Thompson Sampling（管"这次搜什么"这个大方向），
+    否则退化为均匀随机。任何异常都吞掉并回落到均匀——偏好逻辑绝不能
+    影响"能不能换到壁纸"这件事。
+
+    `override`（命令行 `--keyword`）存在时**不让偏好插手**：那是"我这次就要
+    这个词"，再按偏好去挑会把明确的意图变成"参考建议"。
+    """
+    pool, source = keyword_pool(cfg, override)
+    if prefs is not None and source != "override":
+        try:
+            from .prefs import PrefParams
+            p = PrefParams(cfg)
+            if p.enabled:
+                chosen = prefs.sample_keyword(pool, p)
+                if chosen:
+                    return chosen, source, len(pool)
+        except Exception as exc:      # noqa: BLE001 - 偏好坏了也得能换壁纸
+            log.warning("按偏好挑关键词失败，回落到均匀随机：%s", exc)
     return random.choice(pool), source, len(pool)
 
 
@@ -95,8 +150,17 @@ def search(client: WallhavenClient, keyword: str, page: int, *,
 
 
 def pick_random_item(items: list[dict[str, Any]], store: DownloadStore,
-                     skip_downloaded: bool = True) -> dict[str, Any] | None:
-    """从一批结果里随机挑一张，默认跳过已经下载过的。"""
+                     skip_downloaded: bool = True,
+                     prefs: PrefsLike | None = None,
+                     cfg: Config | None = None,
+                     ) -> dict[str, Any] | None:
+    """从一批结果里随机挑一张，默认跳过已经下载过的。
+
+    带偏好时用 softmax 软权重（管"这批里挑哪张"这个细粒度选择）。
+
+    ⚠️ `fresh` 优先的语义必须保留：一旦改成"全池加权"，已经下载过的图会被
+    反复抽出来，use_count 暴涨，去重形同虚设。
+    """
     if not items:
         return None
     pool = items
@@ -104,16 +168,72 @@ def pick_random_item(items: list[dict[str, Any]], store: DownloadStore,
         fresh = [it for it in items if not store.has(str(it.get("id")))]
         if fresh:
             pool = fresh
+
+    if prefs is not None and cfg is not None and len(pool) > 1:
+        try:
+            from .prefs import PrefParams
+            p = PrefParams(cfg)
+            if p.enabled:
+                chosen = prefs.pick_weighted(
+                    pool, p, fill_mode=str(cfg.get("fill_mode") or "fill"))
+                if chosen is not None:
+                    return chosen
+        except Exception as exc:      # noqa: BLE001 - 同上，宁可均匀也不能不换
+            log.warning("按偏好挑图失败，回落到均匀随机：%s", exc)
     return random.choice(pool)
+
+
+# --------------------------------------------------------------------- 详情字段
+# 详情接口 `/api/v1/w/{id}` 才有的字段（搜索接口给不了）。下载和回填两条路
+# 共用这一份抽取逻辑——两处各写一份迟早会不一致。
+DETAIL_FIELDS: tuple[str, ...] = (
+    "tags", "uploader", "views", "favorites", "dimension_x", "dimension_y",
+)
+
+
+def detail_fields(detail: dict[str, Any]) -> dict[str, Any]:
+    """从详情接口的响应里抽出我们关心的字段。纯函数，方便单测。
+
+    返回的字典**只包含确实取到值的键**——没取到的键干脆不出现。这样调用方能用
+    `"uploader" in extra` 区分"接口没给这个字段"和"取回来是空的"，
+    而后者不该覆盖掉记录里已有的值。
+    """
+    from .prefs import tag_names
+
+    out: dict[str, Any] = {}
+    names = tag_names(detail.get("tags") or [])
+    if names:
+        out["tags"] = names
+    uploader = detail.get("uploader")
+    if isinstance(uploader, dict):
+        username = str(uploader.get("username") or "").strip()
+        if username:
+            out["uploader"] = username
+    for key in ("dimension_x", "dimension_y", "views", "favorites"):
+        value = as_int(detail.get(key), 0)
+        if value > 0:
+            out[key] = value
+    return out
 
 
 # --------------------------------------------------------------------- 下载
 def download_wallpaper(item: dict[str, Any], keyword: str, cfg: Config,
                        downloader: Downloader, store: DownloadStore,
                        *, apply: bool = True,
+                       extra: dict[str, Any] | None = None,
                        on_progress: BytesCb | None = None,
                        on_stage: ProgressCb | None = None) -> dict[str, Any]:
-    """下载一张图（已存在则复用），可选立即设为壁纸，返回记录字典。"""
+    """下载一张图（已存在则复用），可选立即设为壁纸，返回记录字典。
+
+    extra 来自详情接口（`detail_fields()`），携带 tags / uploader / 浏览数这些
+    搜索结果里没有的字段。**None 或缺少某个键表示"这次没取到"**，此时沿用旧记录
+    里的同名字段，免得把已经回填好的数据覆盖成空。
+
+    返回的记录里多两个**只存在于返回值、不落盘**的键：`fresh_download`（这次
+    是不是真的新下了文件，而不是复用已有的本地文件）和 `applied`（这次有没有
+    真的动过桌面）。它们是"这一次动作"的属性，打分窗的「换回上一张」靠它们决定
+    要不要删文件、该不该给这个按钮。
+    """
     iid = str(item.get("id") or "")
     if not iid:
         raise WallpaperError("这条结果缺少 id，无法下载")
@@ -144,7 +264,7 @@ def download_wallpaper(item: dict[str, Any], keyword: str, cfg: Config,
     if apply:
         if on_stage:
             on_stage("正在设为桌面壁纸 …")
-        set_wallpaper(dest, cfg.get("fill_mode") or "fill")
+        apply_wallpaper(dest, cfg)
 
     record = {
         "id": iid,
@@ -160,36 +280,393 @@ def download_wallpaper(item: dict[str, Any], keyword: str, cfg: Config,
                          or ((item.get("thumbs") or {}).get("small")) or ""),
         "category": str(item.get("category") or ""),
         "favorites": int(item.get("favorites") or 0),
+        # 浏览数：搜索接口就返回，所以是**免费**的；老记录靠回填补
+        "views": int(item.get("views") or 0),
         "colors": item.get("colors") or [],
     }
+    # 详情接口才有的字段：优先用 extra，其次用搜索结果里自带的（dimension_x/y
+    # 搜索接口也返回），最后才沿用旧记录里的。一个都没取到就不写这个键。
+    old = store.get(iid) or {}
+    for key in DETAIL_FIELDS:
+        value = (extra or {}).get(key) or item.get(key)
+        if key in ("views", "favorites", "dimension_x", "dimension_y"):
+            value = as_int(value, 0)
+        if value:
+            record[key] = value
+        elif old.get(key):
+            record[key] = old[key]
+
     store.upsert(record)
+    # 上面 upsert 内部是 dict(old) + update，存的是副本，所以这里再改返回值
+    # 不会污染落盘的记录。
+    #
+    # 这两个键都是"**这一次动作**"的属性，只活在返回值里、不落盘：
+    #   fresh_download —— 这次是不是真的新下了文件（而不是复用已有的本地文件）
+    #   applied        —— 这次有没有真的动过桌面
+    # 打分窗的「换回上一张」靠它们决定"要不要删文件""该不该给这个按钮"。
+    # 存进记录里下次读出来就是错的了（比如 `applied` 会永远停在 True）。
+    record["fresh_download"] = existing is None
+    record["applied"] = bool(apply)
     log.info("下载并处理完成：%s（%s）", dest, "已设为壁纸" if apply else "仅下载")
     return record
 
 
+# --------------------------------------------------------------------- 设为桌面 / 回退
+def apply_wallpaper(path: str | Path, cfg: Config, *,
+                    remember: bool = True,
+                    history: WallpaperHistory | None = None) -> None:
+    """把 `path` 设为桌面壁纸；默认**把"被换掉的那张"压进回退栈**。
+
+    所有"设壁纸"的地方都应该走这里，而不是直接调 `winwall.set_wallpaper`——
+    漏一处就多一个"换了壁纸却回退不了"的洞。
+
+    remember=False 是给**回退自己**用的：回退时若把当前那张再压回去，
+    「上一张」就变成 A/B 来回弹跳（A→B 退到 A，再点一次又回 B）。
+
+    压栈在 `set_wallpaper` **成功之后**才做：设壁纸失败（图坏了、文件被锁）
+    是最常见的失败，那种情况下桌面根本没变，不该在栈里留一条"假的上一次"。
+    """
+    target = Path(path)
+    previous: str | None = None
+    if remember:
+        try:
+            current = get_current_wallpaper()
+            if current and not same_path(current, target):
+                previous = current
+        except Exception as exc:      # noqa: BLE001 - 读不到当前壁纸不影响换
+            log.warning("读取当前壁纸失败（不影响换壁纸，但这次记不了回退点）：%s", exc)
+
+    set_wallpaper(target, cfg.get("fill_mode") or "fill")
+
+    if previous:
+        try:
+            # 判 `is None` 而不是 `or`：WallpaperHistory 定义了 __len__，
+            # **空栈是 falsy 的**，写 `history or get_history()` 会让显式传进来的
+            # 空栈被悄悄换成全局单例，调用方拿到的是另一个对象（踩过）。
+            hist = get_history() if history is None else history
+            hist.push(previous)
+        except Exception as exc:      # noqa: BLE001 - 记不上也不能算换壁纸失败
+            log.warning("记录上一张壁纸失败（不影响换壁纸）：%s", exc)
+
+
+def rollback_wallpaper(cfg: Config, *, history: WallpaperHistory | None = None,
+                       on_stage: ProgressCb | None = None) -> dict[str, Any] | None:
+    """换回上一张壁纸。没有可回退的了（栈空 / 文件全被删）回 None。
+
+    纯本地操作：不联网、不下载，所以上游挂了、代理断了它照样能用。
+    """
+    # 同样判 `is None`：空栈是 falsy 的，`history or get_history()` 会把它换掉。
+    hist = get_history() if history is None else history
+    target = hist.pop_existing()
+    if not target:
+        log.info("回退请求：回退栈里已经没有可用的壁纸了")
+        return None
+    path = Path(target)
+    if on_stage:
+        on_stage(f"正在换回上一张：{path.name}")
+    try:
+        apply_wallpaper(path, cfg, remember=False, history=hist)
+    except Exception:
+        # 回退失败时**把这一项放回栈**。`pop_existing()` 弹出时就已经落盘了，
+        # 不还回去的话：用户看到"回退失败"，但那个回退点从此消失，下次点会退到
+        # 更早的一张——一次失败白白吃掉一个回退点，而且完全没有提示。
+        try:
+            hist.push(target)
+        except Exception as exc:      # noqa: BLE001 - 放不回去也不能盖掉原错误
+            log.warning("回退失败后把壁纸放回栈也失败了：%s", exc)
+        raise
+    log.info("已换回上一张壁纸：%s", path)
+    return {"path": str(path), "filename": path.name}
+
+
+def _inside_save_dir(path: Path, save_dir: Path) -> bool:
+    """这个文件在保存目录里面吗。
+
+    给"丢进回收站"当护栏用。`move_to_recycle_bin` 走的是 `FOF_ALLOWUNDO`，
+    而 **ALLOWUNDO 只对本地固定磁盘有效**：网络盘、部分 U 盘上没有回收站，
+    那时它等同于**永久删除**。所以路径必须先确认是自己图库里的，绝不能
+    因为记录里的路径被改坏（或用户手改了 `downloaded.json`）就去删别处的文件。
+    """
+    try:
+        root = Path(os.path.normcase(os.path.abspath(str(save_dir))))
+        target = Path(os.path.normcase(os.path.abspath(str(path))))
+    except (OSError, ValueError):
+        return False
+    # 必须是 root **底下**的东西，root 自己不算——判据要和函数名一致，
+    # 否则"路径被改坏成保存目录本身"这种情况会被当成合法目标放过去。
+    return target != root and target.is_relative_to(root)
+
+
+def discard_wallpaper(record: dict[str, Any], cfg: Config, *,
+                      history: WallpaperHistory | None = None,
+                      store: DownloadStore | None = None,
+                      prefs: Any = None,
+                      on_stage: ProgressCb | None = None) -> dict[str, Any]:
+    """「换回上一张」：把刚换上的这张撤掉，桌面退回上一张。
+
+    打分窗和 `--random` 的打分窗共用这一个入口，所以它必须能脱离界面运行——
+    里面一行 Tk 都没有。四步的顺序不能乱：
+
+    1. **先回退桌面**（弹回退栈顶那张）。回退不成功就**到此为止**：桌面还指着
+       这张图，这时候去删文件只会让桌面指向一个不存在的路径。
+    2. 回退成了就**立刻记一次弱负反馈**（`_record_rejection` → `rejected`，
+       `REJECT_SCORE` 配减半的 α）——这一步跟文件无关，桌面已经变了，偏好层
+       就该知道这张被否掉了。**不是** NEUTRAL 的跳过（2026-09-24，D5）。
+    3. 只有"这次真的新下了文件"（`fresh_download`）才丢进**回收站**。复用本地
+       已有文件的情况不删——那是图库里的老成员，不是这次动作产生的垃圾，
+       删掉等于顺手毁掉用户早就存着的图。
+    4. **丢成功了才**把记录从图库里移除。丢失败就留着记录，否则文件还在盘上、
+       库里却没它了，下次会被当成新图重新下载一份。
+
+    **不抛异常**，结果全从返回字典里读：
+        rolled_back     桌面有没有真的换回去（False 时后面几项必然都是 False）
+        path/filename   换回去的那张
+        recycled        文件有没有进回收站
+        recycled_name   被丢进回收站的那个文件名
+        removed_record  记录有没有从图库里删掉
+    """
+    out: dict[str, Any] = {
+        "rolled_back": False, "path": "", "filename": "",
+        "recycled": False, "recycled_name": "", "removed_record": False,
+    }
+    # 判 `is None`：WallpaperHistory 定义了 __len__，**空栈是 falsy 的**，
+    # 写 `history or get_history()` 会把调用方显式传进来的空栈悄悄换掉（踩过）。
+    hist = get_history() if history is None else history
+    db = get_store() if store is None else store
+
+    try:
+        back = rollback_wallpaper(cfg, history=hist, on_stage=on_stage)
+    except Exception as exc:          # noqa: BLE001 - 回退失败就什么都别做
+        log.warning("换回上一张失败，这张保持不动：%s", exc)
+        return out
+    if not back:
+        # 正常路径下按钮已经置灰，走不到这里；留个兜底，免得静默什么都不发生
+        log.info("请求丢弃壁纸，但回退栈里没有可用的上一张，不做任何改动")
+        return out
+
+    out["rolled_back"] = True
+    out["path"] = str(back.get("path") or "")
+    out["filename"] = str(back.get("filename") or "")
+    _record_rejection(record, cfg, prefs)
+
+    iid = str(record.get("id") or "")
+    target = Path(str(record.get("path") or ""))
+
+    if not record.get("fresh_download"):
+        log.info("这张是复用本地已有文件，回退但不删文件：%s", target)
+        return out
+
+    if same_path(target, out["path"]):
+        # 理论上不可能（要丢的那张和刚换回去的是两张不同的图）。真发生了就以
+        # "保住文件"为准——宁可留下一个多余文件，也不能把桌面指着的那张删了。
+        log.warning("要丢弃的文件和刚换回去的是同一个，不删：%s", target)
+        return out
+
+    if not _inside_save_dir(target, cfg.save_dir):
+        log.warning("这张图不在保存目录里，不删：%s（保存目录 %s）", target, cfg.save_dir)
+        return out
+
+    out["recycled_name"] = target.name
+    out["recycled"] = move_to_recycle_bin(target)
+    if not out["recycled"]:
+        log.warning("文件没能移入回收站，保留记录，免得它变成没人管的孤儿文件：%s", target)
+        return out
+
+    try:
+        cleanup_empty_dirs(cfg.save_dir, target.parent)
+    except Exception as exc:          # noqa: BLE001 - 清目录失败不影响结果
+        log.warning("清理空目录失败：%s", exc)
+    try:
+        db.remove(iid)
+        out["removed_record"] = True
+    except Exception as exc:          # noqa: BLE001 - 文件已经进回收站了，这是收尾
+        log.warning("从图库移除记录失败（文件已进回收站）：%s", exc)
+    log.info("「换回上一张」完成：已丢弃 %s，回到 %s", target.name, out["filename"])
+    return out
+
+
+def _record_rejection(record: dict[str, Any], cfg: Config,
+                      prefs: PrefsLike | None = None) -> None:
+    """把"这张被否掉了"记成一次**弱负反馈**。
+
+    2026-09-24 改（见 docs/fixed-defects.md D5）。原来是记成一次跳过（NEUTRAL），
+    理由是"**'我没看上'和'我觉得它很差'不是一回事**，真打 0 分会连坐它身上那些
+    其实无辜的标签（比如 `nature`）"。那个理由**是对的**，但结论过头了：
+    把信号整段扔掉，等于让"我看了、明确不要"和"我没空看"变成同一种样本。
+
+    现在折中成"有方向但很轻"：偏好层用一个偏低的分数（`REJECT_SCORE`）配
+    **减半的 α** 吃进这次否定——既不会让一次误触把一个主题整体压下去，
+    也不再丢掉这个信号。真正的"跳过"（弹窗超时 / 点「跳过」）仍然记 NEUTRAL。
+
+    prefs 传 None 表示用全局单例；传进来一个 `PreferenceStore` 就走它（单测用）。
+    """
+    try:
+        from .prefs import apply_rating
+        apply_rating(record, {"rejected": True}, cfg, prefs=prefs)
+    except Exception as exc:          # noqa: BLE001 - 偏好写不进去不影响换回
+        log.warning("记录「换回上一张」的弱负反馈失败：%s", exc)
+
+
 # --------------------------------------------------------------------- 随机换一张
+def local_library_pick(store: DownloadStore,
+                       *, exclude: set[str] | None = None) -> dict[str, Any] | None:
+    """从本地已下载的图里随机挑一张（只认文件确实还在的）。
+
+    exclude 是「不想再抽到」的文件路径集合（按大小写不敏感比较），一般传当前
+    壁纸，免得"换了个寂寞"。但如果排除之后一张都不剩（本地只剩当前这一张），
+    就退回未过滤的列表——换回同一张也强过换不了。一条可用记录都没有时回 None。
+    """
+    alive: list[dict[str, Any]] = []
+    for rec in store.all():
+        path = str(rec.get("path") or "")
+        if path and Path(path).is_file():
+            alive.append(rec)
+    if not alive:
+        return None
+    skip = {str(p).lower() for p in (exclude or ())}
+    fresh = [r for r in alive if str(r.get("path") or "").lower() not in skip]
+    return random.choice(fresh or alive)
+
+
+def _apply_local_fallback(cfg: Config, store: DownloadStore,
+                          on_stage: ProgressCb | None = None,
+                          *, exclude: set[str] | None = None) -> dict[str, Any] | None:
+    """上游不可用时，退回本地图库换一张。任何失败都回 None，让调用方照常报错。
+
+    这条路径是**纯本地**的：不碰网络，所以哪怕代理挂了、wallhaven 宕机，
+    也一定能把壁纸换掉。代价是换到的不是新图，所以默认关闭
+    （配置项 `offline_fallback`）——「换一张新的」和「换回旧的」是两种意图，
+    不能替用户做主。
+    """
+    try:
+        rec = local_library_pick(store, exclude=exclude)
+        if rec is None:
+            log.warning("本地图库没有可用文件，无法回退")
+            return None
+        path = Path(str(rec.get("path")))
+        if on_stage:
+            on_stage(f"wallhaven 不可用，改从本地图库换一张：{path.name}")
+        apply_wallpaper(path, cfg)
+        # 这确实是一次"使用"，所以走 upsert 让 use_count 正常累加
+        store.upsert(rec)
+        log.info("已回退到本地图库：%s", path)
+        out = store.get(str(rec.get("id") or "")) or rec
+        # 这条路径同样**动过桌面**，所以打分窗该给「换回上一张」。但它是复用图库里
+        # 已有的文件，`fresh_download` 是 False —— 回退时只换桌面、不删文件，
+        # 那是对的：这张图本来就在图库里，不是这次产生的。
+        out["applied"] = True
+        out["fresh_download"] = False
+        return out
+    except Exception as exc:          # noqa: BLE001 - 回退失败也不能盖掉原始错误
+        log.warning("本地图库回退失败：%s", exc)
+        return None
+
+
+def describe_filters(filters: dict[str, Any], keyword: str = "") -> str:
+    """把一次随机用的搜索条件压成一行人话（状态栏用）。
+
+    存在的理由（2026-09-24 加，见 docs/fixed-defects.md 的 N5）：搜索页的
+    「随机换一张」以前**完全忽略搜索页上的筛选**，一律走设置页的默认配置——
+    用户把关键词填成 `cyberpunk`、比例改成 21:9，点下去却按 `nature` + 16:9 出图，
+    而且界面上看不出任何原因。现在条件跟搜索页走，并且**把用了什么条件说出来**。
+    """
+    kw = keyword or str(filters.get("keyword") or "")
+    parts = [f"关键词「{kw}」" if kw else "不限关键词"]
+    res = str(filters.get("atleast") or "")
+    if res:
+        parts.append(f"≥{res}")
+    ratio = str(filters.get("ratios") or "")
+    parts.append(ratio.replace("x", ":") if ratio else "不限比例")
+    sorting = str(filters.get("sorting") or "")
+    if sorting:
+        parts.append(sorting)
+    return " · ".join(parts)
+
+
 def random_wallpaper(cfg: Config | None = None, *,
                      client: WallhavenClient | None = None,
                      downloader: Downloader | None = None,
                      store: DownloadStore | None = None,
-                     on_stage: ProgressCb | None = None) -> dict[str, Any]:
-    """抓一张随机壁纸并设为桌面。读设置页的默认配置。"""
+                     prefs: PrefsLike | None = None,
+                     filters: dict[str, Any] | None = None,
+                     keyword_override: str | None = None,
+                     apply: bool = True,
+                     on_stage: ProgressCb | None = None,
+                     allow_local_fallback: bool | None = None) -> dict[str, Any]:
+    """抓一张随机壁纸并设为桌面。读设置页的默认配置。
+
+    prefs 传 None 表示不启用偏好（内部会尝试取全局单例，取不到就退化为
+    和以前完全一样的行为）。
+
+    `filters` 是**搜索页当前的筛选条件**（`search_tab._current_filters()` 的形状：
+    keyword / categories / atleast / ratios / sorting / order）。给了就用它，
+    没给的键回落到配置。这是为了让搜索页的「随机换一张」跟搜索页看到的条件一致。
+
+    `keyword_override` 给命令行 `--keyword` 用：**只影响这一次调用**，不碰配置
+    （见 `keyword_pool` 的说明）。`filters` 里的 keyword 优先级低于它。
+
+    `apply=False` = **只下载，不设为壁纸**（命令行 `--download-only`，backlog #28）。
+    攒图库时用得上。这条路径上：
+      * 不会动桌面，所以也不会压回退栈；
+      * 打分窗**不会弹**（`record["applied"]` 是 False，`prompt_rating` 会跳过）
+        ——连"这张壁纸怎么样"都问不出口，因为用户根本没看到它；
+      * 上游故障时的"从本地图库换一张"**整个不适用**（那是"换壁纸"的降级路径）。
+
+    allow_local_fallback 传 None 表示跟随配置项 `offline_fallback`（默认关闭）。
+    打开后，上游整体不可用时会退回本地已下载的图，而不是直接失败。
+    """
     cfg = cfg or get_config()
     client = client or WallhavenClient(cfg)
     downloader = downloader or Downloader(cfg)
     store = store or get_store()
+    if prefs is None:
+        prefs = _safe_prefs()
 
-    keyword, source, pool_size = pick_keyword(cfg)
+    f = dict(filters or {})
+    override = keyword_override or (str(f.get("keyword") or "").strip() or None)
+    keyword, source, pool_size = pick_keyword(cfg, prefs, override)
     if on_stage:
-        if source == "fallback":
+        if f:
+            # 条件来自搜索页时，直接把"这次按什么搜"摊开说——一句话顶掉下面
+            # 那几条只讲关键词的提示，免得状态栏被两条互相盖掉。
+            on_stage(f"按搜索页的条件：{describe_filters(f, keyword)}")
+        elif source == "override":
+            on_stage(f"使用命令行指定的关键词「{keyword}」")
+        elif source == "fallback":
             on_stage(f"使用关键词「{keyword}」（默认关键词为空，已回落到内置分类）")
         elif pool_size > 1:
             on_stage(f"从 {pool_size} 个关键词中随机选了「{keyword}」")
         else:
             on_stage(f"使用关键词「{keyword}」")
 
-    atleast = resolve_atleast(cfg)
+    atleast = str(f.get("atleast") or "") or resolve_atleast(cfg)
+    ratios = f.get("ratios", cfg.get("ratio"))
+    sorting = f.get("sorting", cfg.get("sorting"))
+    order = f.get("order", cfg.get("order"))
+    categories = f.get("categories")
+    color = f.get("color", cfg.get("color"))
     last_error: Exception | None = None
+
+    # ---- 反差探索（"意外惊喜"）
+    #
+    # 以小概率换一条「你喜欢的主题 × 你评分低 / 没试过的风格」的查询，比如
+    # `forest anime`。**不动 API 调用次数**——只是换了个 q 参数，因为 wallhaven
+    # 的查询语法里空格 = AND（见 docs/fixed-defects.md 的 N10）。
+    #
+    # 只在**没给搜索页条件、也没给 `--keyword`** 时走：那两种都是"我就要按这些
+    # 条件搜"，替它们做主不合适。
+    explore = None if (f or keyword_override) else _explore_pick(prefs, cfg)
+    if explore is not None:
+        picked = _try_explore(
+            cfg, client, downloader, store, prefs, explore,
+            atleast=atleast, categories=categories, ratios=ratios,
+            sorting=sorting, order=order, color=color, apply=apply,
+            on_stage=on_stage,
+        )
+        if picked is not None:
+            return picked
+        # 没成就退回普通通道（`keyword` 一个字都没改，`_try_explore` 全在自己的
+        # 局部里用探索查询）。**不能因为一次探索失败就整次换壁纸失败。**
 
     # 多试几页，尽量避开已经下载过的图
     for attempt in range(4):
@@ -197,38 +674,209 @@ def random_wallpaper(cfg: Config | None = None, *,
         try:
             result = client.search(
                 keyword=keyword, page=page, atleast=atleast,
-                ratios=cfg.get("ratio"), sorting=cfg.get("sorting"),
-                color=cfg.get("color"),
+                categories=categories, ratios=ratios, sorting=sorting, order=order,
+                color=color,
             )
         except WallpaperError as exc:
             last_error = exc
             log.warning("第 %d 次搜索失败：%s", attempt + 1, exc)
+            if exc.kind in UPSTREAM_DOWN_KINDS:
+                # 上游整体不可用，换页码不可能有不同结果，别再白等剩下的次数
+                log.warning("上游不可用（%s），不再换页重试", exc.kind)
+                break
             continue
 
         items = result.get("items") or []
-        item = pick_random_item(items, store)
+        item = pick_random_item(items, store, prefs=prefs, cfg=cfg)
         if item is None:
             last_error = NoResult(f"关键词「{keyword}」没有搜到结果")
             continue
 
+        # 补一次详情请求拿 tags / 作者。这两个搜索接口都不返回。
+        # 只对最终选中的这一张请求——对 24 张候选都请求会直接打爆限流。
+        extra = fetch_detail_fields(client, item, on_stage)
+
         try:
             return download_wallpaper(item, keyword, cfg, downloader, store,
-                                      apply=True, on_stage=on_stage)
+                                      apply=apply, extra=extra, on_stage=on_stage)
         except WallpaperError as exc:
             last_error = exc
             log.warning("下载失败，换一张重试：%s", exc)
+            # 图片地址本身有问题（404 / 解析失败 / 磁盘写不进）值得换一张再试；
+            # 但网络层挂了的话，换哪张都一样，立刻收手。
+            if exc.kind in UPSTREAM_DOWN_KINDS:
+                log.warning("下载阶段上游不可用（%s），不再换图重试", exc.kind)
+                break
             continue
+
+    # 上游整体不可用 + 用户开了降级开关 → 从本地图库换一张，别让"换壁纸"彻底失败。
+    # `apply=False`（只下载）时整条路不适用：它做的事就是"换一张桌面"，
+    # 而这次我们压根不该动桌面。
+    if allow_local_fallback is None:
+        allow_local_fallback = bool(cfg.get("offline_fallback", False))
+    if (apply and allow_local_fallback and isinstance(last_error, WallpaperError)
+            and last_error.kind in UPSTREAM_DOWN_KINDS):
+        record = _apply_local_fallback(
+            cfg, store, on_stage, exclude={get_current_wallpaper()})
+        if record is not None:
+            return record
 
     if isinstance(last_error, WallpaperError):
         raise last_error
     raise WallpaperError("随机换壁纸失败，重试多次仍未成功")
 
 
+def _safe_prefs() -> PrefsLike | None:
+    """拿全局偏好单例。失败时回 None，让调用方走原来的均匀随机。"""
+    try:
+        from .prefs import get_prefs
+        return get_prefs()
+    except Exception as exc:          # noqa: BLE001
+        log.warning("偏好模块不可用，本次按均匀随机：%s", exc)
+        return None
+
+
+# --------------------------------------------------------------------- 反差探索
+def _prefs_call(prefs: PrefsLike | None, method: str, *args: Any) -> None:
+    """调偏好层的一个方法并落盘。**失败只记日志**——探索是锦上添花。"""
+    fn = getattr(prefs, method, None)
+    if not callable(fn):
+        return
+    try:
+        fn(*args)
+        save = getattr(prefs, "save", None)   # 测试用的假实现可能没有 save
+        if callable(save):
+            save()
+    except Exception as exc:          # noqa: BLE001
+        log.warning("偏好层 %s 调用失败：%s", method, exc)
+
+
+def _explore_pick(prefs: PrefsLike | None,
+                  cfg: Config) -> tuple[str, tuple[str, str]] | None:
+    """问一次"这次要不要走反差探索"。要就返回 `(查询串, (主题, 风格))`。
+
+    所有异常都吞掉——探索只是锦上添花，绝不能影响"能不能换到壁纸"。
+    """
+    if prefs is None:
+        return None
+    try:
+        from .prefs import PrefParams
+        p = PrefParams(cfg)
+        if not p.enabled:
+            return None
+        # `effective_explore_p` 会按探索通道的历史战绩自动降频（护栏之一）
+        chance = prefs.effective_explore_p(p)
+        if chance <= 0 or random.random() >= chance:
+            return None
+        return prefs.pick_explore_query(p)
+    except Exception as exc:          # noqa: BLE001
+        log.warning("反差探索不可用，本次走普通通道：%s", exc)
+        return None
+
+
+def _try_explore(cfg: Config, client: WallhavenClient, downloader: Downloader,
+                 store: DownloadStore, prefs: PrefsLike | None,
+                 explore: tuple[str, tuple[str, str]], *,
+                 atleast: str, categories: Any, ratios: Any, sorting: Any,
+                 order: Any, color: Any, apply: bool = True,
+                 on_stage: ProgressCb | None = None
+                 ) -> dict[str, Any] | None:
+    """走一次探索通道。成功返回记录，失败返回 None（调用方退回普通通道）。
+
+    **只试一次、只搜第 1 页**：探索查询是"两个 tag 的交集"，命中面本来就窄，
+    搜不到就是没货——换页码也没用，只会白烧配额（`random_wallpaper` 那个 4 次
+    换页循环是给普通通道准备的）。
+    """
+    query, pair = explore
+    if on_stage:
+        on_stage(f"惊喜探索：{pair[0]} × {pair[1]}"
+                 "（你喜欢的主题 × 你较少尝试的风格）")
+    try:
+        result = client.search(keyword=query, page=1, atleast=atleast,
+                               categories=categories, ratios=ratios,
+                               sorting=sorting, order=order, color=color)
+    except WallpaperError as exc:
+        log.warning("探索查询「%s」搜索失败：%s", query, exc)
+        return None
+
+    item = pick_random_item(result.get("items") or [], store, prefs=prefs, cfg=cfg)
+    if item is None:
+        # 这组词没货 → 记一笔重罚（比"打低分"重：搜不出东西说明这个词组合
+        # 根本不存在，再试一百次也一样）
+        _prefs_call(prefs, "penalize_combo", pair[0], pair[1])
+        log.info("探索查询「%s」没有结果，已拉黑这组组合", query)
+        if on_stage:
+            on_stage(f"「{pair[0]} × {pair[1]}」没搜到图，改走普通通道")
+        return None
+
+    extra = fetch_detail_fields(client, item, on_stage)
+    try:
+        record = download_wallpaper(item, query, cfg, downloader, store,
+                                    apply=apply, extra=extra, on_stage=on_stage)
+    except WallpaperError as exc:
+        log.warning("探索通道下载失败，改走普通通道：%s", exc)
+        return None
+
+    # 这三个键**只活在返回值里**（`download_wallpaper` 内部已经 upsert 完了，
+    # 所以不会落进 downloaded.json）——和 `fresh_download` / `applied` 同一个套路。
+    record["_explore"] = True
+    record["_explore_pair"] = pair
+    _prefs_call(prefs, "mark_explored")
+    log.info("探索通道出图：%s（%s × %s）", record.get("filename"), pair[0], pair[1])
+    return record
+
+
+def fetch_detail_fields(client: WallhavenClient, item: dict[str, Any],
+                         on_stage: ProgressCb | None) -> dict[str, Any]:
+    """取这张图**详情接口才有的**字段（tags / 作者 / 浏览数…）。
+
+    这个请求是**尽力而为**的：拿不到就当作"没取到"，绝不能让整次换壁纸失败，
+    所以吞掉全部异常只记日志。返回空字典表示没取到。
+
+    以前这里叫 `_fetch_tags` 并且只在 `pref_enabled` 时才发请求——那时 tags 只服务
+    偏好学习。现在标签和作者是**要显示给人看的**，所以关掉偏好学习也得取。
+    """
+    iid = str(item.get("id") or "")
+    if not iid:
+        return {}
+    try:
+        detail = client.fetch_detail(iid)
+    except Exception as exc:          # noqa: BLE001 - 尽力而为，失败不阻断换壁纸
+        log.warning("获取 %s 的详情失败，本次没有标签/作者：%s", iid, exc)
+        return {}
+    out = detail_fields(detail)
+    # 详情接口还带回了 dimension_x/y，顺手补进 item，让分辨率适配度能算
+    for key in ("dimension_x", "dimension_y"):
+        if not item.get(key) and detail.get(key):
+            item[key] = detail[key]
+    names = out.get("tags") or []
+    if on_stage and names:
+        on_stage(f"已获取 {len(names)} 个标签")
+    return out
+
+
 def delete_wallpaper(record: dict[str, Any], cfg: Config) -> None:
-    """删除本地文件并清理空目录（历史面板用）。"""
+    """把本地文件**移入回收站**并清理空目录（历史面板用）。
+
+    两道护栏，缺一不可（都是 2026-09-24 补的，见 docs/fixed-defects.md D1 / D9）：
+
+    * **必须在保存目录里**（`_inside_save_dir`）。`record["path"]` 是会被改坏的
+      数据——用户手改 `downloaded.json`、迁移中断留下半截路径、别的版本写坏字段。
+      没有这道检查，历史页点一下「删除」就会把保存目录**之外**的任意文件删掉。
+      `discard_wallpaper()` 一直有这道护栏，这里原本是漏的。
+    * **走回收站，不用 `unlink()`**。历史页的「删除」和「换回上一张」是同一个
+      用户意图（"这张我不要了"），行为必须一致——都进回收站，误删了能捞回来。
+      以前这里直接永久删除，两条删除语义不一致，用户没法判断"删错了能不能捞回来"。
+
+    失败抛 `WallpaperError`（让调用方能提示用户）；**静默返回会让用户以为删掉了**。
+    """
     path = Path(str(record.get("path") or ""))
-    if path.is_file():
-        path.unlink()
+    if not _inside_save_dir(path, cfg.save_dir):
+        raise WallpaperError(f"这条记录的文件不在保存目录里，拒绝删除：{path}")
+    if not path.is_file():
+        return                      # 文件已经不在了，没什么可删的
+    if not move_to_recycle_bin(path):
+        raise WallpaperError(f"文件没能移入回收站（可能被占用、或磁盘只读）：{path}")
     cleanup_empty_dirs(cfg.save_dir, path.parent)
 
 
@@ -249,11 +897,17 @@ def _unique_target(dest: Path) -> Path:
 
 
 def migrate_wallpapers(old_dir: Path, new_dir: Path, store: DownloadStore,
-                       on_progress: ProgressCb | None = None) -> dict[str, Any]:
+                       on_progress: ProgressCb | None = None,
+                       on_count: Callable[[int, int], None] | None = None
+                       ) -> dict[str, Any]:
     """把已下载的壁纸从旧保存目录搬到新目录，并同步历史记录里的路径。
 
     只处理历史记录里、且文件确实还在的那些。源文件已经不在的记录原样跳过
     （那是「重新下载」的活）。返回统计字典。
+
+    `on_progress` 给状态栏文字，`on_count(done, total)` 给**进度条**（backlog #24）。
+    以前只有前者，所以进度条一直停在 0.1——迁移本身是低频操作，但"搬 200 个文件
+    时进度条一动不动"看起来就像卡死了。
     """
     old_dir = Path(old_dir)
     new_dir = Path(new_dir)
@@ -282,6 +936,8 @@ def migrate_wallpapers(old_dir: Path, new_dir: Path, store: DownloadStore,
 
         if on_progress and (idx == 1 or idx % 5 == 0 or idx == len(records)):
             on_progress(f"正在迁移 {idx}/{len(records)}：{src.name}")
+        if on_count:
+            on_count(idx, len(records))
 
         dest = new_dir / rel
         try:
@@ -380,6 +1036,122 @@ def redownload_wallpaper(rec: dict[str, Any], cfg: Config,
     store.update_fields(iid, fields)
     log.info("重新下载完成：%s", dest)
     return store.get(iid) or {**rec, **fields}
+
+
+# --------------------------------------------------------------------- 存量回填
+# 判定「这条记录还缺东西」的字段：详情接口能给、而老记录里没有的那些。
+#
+# `favorites` **不在**其中——搜索接口本来就返回它，记录里一直都有，拿它当触发
+# 条件只会让每条记录永远"看起来缺东西"、每次启动都白跑一遍回填。
+BACKFILL_KEYS: tuple[str, ...] = (
+    "tags", "uploader", "views", "dimension_x", "dimension_y",
+)
+
+
+def _needs_backfill(rec: dict[str, Any]) -> bool:
+    """这条记录还缺不缺要显示的详情字段。"""
+    return any(not rec.get(key) for key in BACKFILL_KEYS)
+
+
+def backfill_meta(cfg: Config, client: WallhavenClient, store: DownloadStore,
+                  *, prefs: PrefsLike | None = None,
+                  on_progress: ProgressCb | None = None,
+                  limit: int = 0) -> dict[str, Any]:
+    """给历史记录补详情字段：标签 / 作者 / 浏览数 / 分辨率。
+
+    这些记录是在"下载时顺手问一次详情接口"接入之前下的，所以缺这些字段。
+    历史页要显示它们，因此**一次详情请求把几个字段一起补上**——以前只补 tags，
+    想再补作者和浏览数就得把同一个请求重发一遍（19 条就是白花 6 秒）。
+
+    只补客观字段，**不生成任何评分**——没有用户的主观打分就不能伪造偏好，
+    否则用"下载过"当"喜欢"会污染整个学习起点。
+
+    `cfg` 现在用不到了（触发条件不再看 `pref_enabled`，理由见 `need_backfill`），
+    留着是为了不破坏调用方签名。
+
+    limit > 0 时最多处理这么多条（调试用）。
+    """
+    stats: dict[str, Any] = {"total": 0, "ok": 0, "failed": 0, "skipped": 0,
+                             "aborted": 0, "errors": []}
+    pending = [r for r in store.all() if _needs_backfill(r)]
+    stats["total"] = len(pending)
+    if limit > 0:
+        pending = pending[:limit]
+    if not pending:
+        return stats
+
+    touched = False
+    for idx, rec in enumerate(pending, 1):
+        iid = str(rec.get("id") or "")
+        if not iid:
+            stats["skipped"] += 1
+            continue
+        if on_progress:
+            on_progress(f"补录信息 {idx}/{len(pending)}：{rec.get('filename') or iid}")
+        try:
+            detail = client.fetch_detail(iid)
+        except Exception as exc:      # noqa: BLE001 - 单条失败不中断整体
+            kind = getattr(exc, "kind", "")
+            if kind in UPSTREAM_DOWN_KINDS:
+                # N1：上游整体挂了，剩下的每一条都注定以同样方式失败。原来这里
+                # 继续 continue 下去，等于给每次启动都加上"白跑 N 次注定失败的
+                # 请求"的固定开销，还给已经出问题的对方加压。剩下的留到下次启动。
+                stats["aborted"] = len(pending) - idx + 1
+                log.warning("上游不可用（%s），回填中断，剩余 %d 条留到下次：%s",
+                            kind, stats["aborted"], exc)
+                break
+            stats["failed"] += 1
+            stats["errors"].append(f"{iid}: {exc}")
+            log.warning("回填 %s 的详情字段失败：%s", iid, exc)
+            continue
+        fields = detail_fields(detail)
+        if fields:
+            store.update_fields(iid, fields, save=False)
+            touched = True
+        stats["ok"] += 1
+
+    if touched:
+        store.save()
+
+    # 把回填到的 tags 登记进语料统计，IDF 才有多样本可用。
+    #
+    # 三个要点，都是踩过才知道的：
+    #   · **必须带 image_id** —— 幂等的关键。这里遍历的是"全部带 tags 的记录"，
+    #     而不是"本次补到的那些"（后者拿不到旧记录里已有的 tags），所以没有幂等
+    #     键就会每次启动把整批再累加一遍 `tag_doc_freq`，而分母不涨 → 出现率被
+    #     系统性高估 → IDF 把词全压成 0 → 主题 / 风格层**静默失效**。
+    #   · **count_image 那个开关已经删了** —— 一张图的 tags 进了分子，它就必须进
+    #     分母。原来传 False（理由是"这些图已经存在，不该抬 total_images"）会让
+    #     分子分母不是同一批图，算出来的出现率直接偏高。去重交给 corpus_ids。
+    #   · **要落盘** —— 改的是偏好数据，以前这里只 `store.save()`，登记结果只活在
+    #     内存里，要等下一次评分才顺带写出去。
+    if prefs is not None and stats["ok"]:
+        try:
+            for rec in store.all():
+                names = rec.get("tags")
+                iid = str(rec.get("id") or "")
+                if names and iid:
+                    prefs.note_tags(names, image_id=iid)
+            save = getattr(prefs, "save", None)      # 假实现（测试）可能没有 save
+            if callable(save):
+                save()
+        except Exception as exc:      # noqa: BLE001
+            log.warning("登记回填语料失败：%s", exc)
+
+    log.info("详情字段回填完成：%s", {k: v for k, v in stats.items() if k != "errors"})
+    return stats
+
+
+def need_backfill(cfg: Config, store: DownloadStore) -> bool:
+    """要不要跑一次存量回填。
+
+    以前只在启用偏好学习时才回填——那时 tags 只服务偏好学习，关掉就没必要取。
+    现在标签/作者/浏览数是**历史页要显示给人看的**，所以关掉偏好学习也得回填。
+    """
+    try:
+        return any(_needs_backfill(r) for r in store.all())
+    except Exception:             # noqa: BLE001
+        return False
 
 
 # --------------------------------------------------------------------- 小工具

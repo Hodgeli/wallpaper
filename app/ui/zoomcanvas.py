@@ -74,22 +74,54 @@ class ZoomCanvas(tk.Canvas):
         self._center()
         self._render(final=True)
 
+    def actual_zoom(self) -> float:
+        """1:1 对应的 `_zoom` 倍数（`_zoom` 是**相对"适应窗口"**的倍数）。
+
+        它不一定落在 `[MIN_ZOOM, MAX_ZOOM]` 里：图比画布小时适应窗口是**放大**的，
+        1:1 就比适应窗口小（倍数 < 1）；图远大于画布时 1:1 又可能超过 12 倍。
+        所以调用方别拿 `_zoom > 1` 当"是不是 1:1"的判据。
+        """
+        return (1.0 / self._fit) if self._fit > 0 else 1.0
+
+    def is_actual_size(self) -> bool:
+        """当前是不是已经 1:1（留一点浮点容差）。"""
+        return self._src is not None and abs(self._zoom - self.actual_zoom()) < 1e-3
+
     def actual_size(self) -> None:
-        """1:1，即一个源图像素对应一个屏幕像素。"""
+        """1:1，即一个源图像素对应一个屏幕像素。
+
+        原来这里是 `max(MIN_ZOOM, min(MAX_ZOOM, 1/_fit))`，两头都被夹死，于是：
+        - **小图**（比画布小，适应窗口时被放大）：`1/_fit < 1` 被夹成 1.0，
+          跟"适应窗口"完全一样，双击看着像没反应；
+        - **超大图**：`1/_fit > 12` 被夹成 12 倍，用户以为按了 1:1 其实还差得远。
+        现在直接取真实倍数（`_zoom_bounds()` 会自动把区间撑开到容纳它）。
+        """
         if not self._src or self._fit <= 0:
             return
-        self._zoom = max(MIN_ZOOM, min(MAX_ZOOM, 1.0 / self._fit))
+        self._zoom = max(1e-6, self.actual_zoom())
+        self._clamp_center()
         self._render(final=True)
 
+    def _zoom_bounds(self) -> tuple[float, float]:
+        """当前允许的缩放区间。
+
+        常规是 `[MIN_ZOOM, MAX_ZOOM]`，但 `actual_size()` 会把 `_zoom` 放到区间外
+        （见上面那段）。区间必须**至少包含当前值**，否则在 1:1 上滚一格，倍数会被
+        夹回 1.0 或 12.0，画面"啪"地跳回去——比不能 1:1 更莫名其妙。
+        """
+        return (min(MIN_ZOOM, self._zoom), max(MAX_ZOOM, self._zoom))
+
     def set_zoom(self, zoom: float) -> None:
-        self._zoom = max(MIN_ZOOM, min(MAX_ZOOM, zoom))
+        low, high = self._zoom_bounds()
+        self._zoom = max(low, min(high, zoom))
         self._clamp_center()
         self._render(final=True)
 
     def zoom_by(self, factor: float, anchor: tuple[int, int] | None = None) -> None:
         if not self._src:
             return
-        new_zoom = max(MIN_ZOOM, min(MAX_ZOOM, self._zoom * factor))
+        low, high = self._zoom_bounds()
+        new_zoom = max(low, min(high, self._zoom * factor))
         if abs(new_zoom - self._zoom) < 1e-6:
             return
         if anchor is None:
@@ -187,7 +219,13 @@ class ZoomCanvas(tk.Canvas):
                 crop = crop.resize((out_w, out_h), resample)
             self._photo = ImageTk.PhotoImage(crop)
             self.itemconfigure(self._img_id, image=self._photo)
-            self.coords(self._img_id, (x0 - left) * scale, (y0 - top) * scale)
+            # 缩到"适应窗口"以下时（小图的 1:1 就是这样）图会比视口小，
+            # 不补偏移的话它会贴在左上角，右下留一大片空白，看着像没画好。
+            off_x = max(0.0, (cw - out_w) / 2)
+            off_y = max(0.0, (ch - out_h) / 2)
+            self.coords(self._img_id,
+                        off_x + (x0 - left) * scale,
+                        off_y + (y0 - top) * scale)
         except (tk.TclError, ValueError, MemoryError):
             return
 
@@ -251,7 +289,10 @@ class ZoomCanvas(tk.Canvas):
     def _on_double(self, _event: tk.Event) -> None:
         if not self._src:
             return
-        if self._zoom > 1.05:
+        # 判据**不能**是 `self._zoom > 1.05`：小图的 1:1 倍数是小于 1 的
+        # （适应窗口时被放大了），那样双击一次进 1:1、再双击还是进 1:1，
+        # 看着像坏了。直接问"当前是不是已经 1:1"。
+        if self.is_actual_size():
             self.fit()
         else:
             self.actual_size()

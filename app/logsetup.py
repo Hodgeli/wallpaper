@@ -27,12 +27,16 @@ def setup_logging(level: int = logging.INFO, to_stderr: bool = True) -> logging.
     )
 
     try:
+        # **不要加 `delay=True`**：那样文件是"第一次写日志时"才打开的，构造
+        # `TimedRotatingFileHandler` 本身不会碰磁盘，下面这个 `except OSError`
+        # 就永远走不到——目录不可写时不是在这里被兜住，而是变成每次写日志都
+        # 静默失败（`--noconsole` 下连 stderr 都没有，等于日志凭空消失）。
+        # 在这里就把文件打开，坏路径当场就能被发现，且代价只是启动时建一个空文件。
         fh = TimedRotatingFileHandler(
             LOG_DIR / "wallpaper.log",
             when="midnight",
             backupCount=7,
             encoding="utf-8",
-            delay=True,
         )
         fh.suffix = "%Y-%m-%d"
         fh.setFormatter(fmt)
