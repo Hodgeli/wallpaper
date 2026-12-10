@@ -1,0 +1,9 @@
+# 新建 issue 时页面顶部多一条入口，避免"安全问题"被当成普通 bug 公开贴出来。
+blank_issues_enabled: true
+contact_links:
+  - name: 报告安全漏洞（私密）
+    url: https://github.com/Hodgeli/wallpaper/security/advisories/new
+    about: 请不要开公开 issue。API Key 泄露、越权读写等安全问题走这里。
+  - name: 使用问题先看 README
+    url: https://github.com/Hodgeli/wallpaper#常见问题
+    about: 搜不到图 / 需要代理 / 退不回上一张 / 历史显示已丢失，这些都有现成答案。

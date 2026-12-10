@@ -1,0 +1,45 @@
+name: 功能建议
+description: 想要新功能，或现有功能用着别扭
+title: "[Feature] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先说清"你要解决什么问题"比"你要什么按钮"更有用——实现方式可以商量，问题不能猜。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想解决的问题
+      description: 现在哪里别扭、多花了什么时间、在什么场景下会碰到
+      placeholder: 我每周整理一次图库，现在只能一条条移到回收站
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你希望的用法
+      description: 如果有具体想法就写，没有也行
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternative
+    attributes:
+      label: 现在的替代办法
+      description: 你现在怎么绕过去的，或者别的工具怎么做的
+    validations:
+      required: false
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: 影响范围
+      options:
+        - 只影响某个页面 / 某个按钮
+        - 影响整条流程（搜索 → 下载 → 换壁纸）
+        - 是新的独立能力
+        - 不确定
+    validations:
+      required: true

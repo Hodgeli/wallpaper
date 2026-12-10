@@ -1,0 +1,148 @@
+# Release：打 tag 时自动打包 exe 并发布到 GitHub Releases。
+#
+# 用法（维护者）：
+#   1. 改 `app/config.py` 的 APP_VERSION，把 CHANGELOG 的 `[未发布]` 改成 `[x.y.z] — 日期`
+#   2. git tag vX.Y.Z && git push origin vX.Y.Z
+#   3. 这个 workflow 自动构建、校验版本号、发 Release 并挂上 exe + SHA256
+#
+# 为什么用 tag 触发而不是 push 到 master：
+#   Release 是"对外承诺某个版本可用"，得有一个明确的、可回溯的锚点。tag 就是那个锚点，
+#   而 master 上每次提交都发版会把 Release 列表刷成流水账。
+#
+# 为什么用 `gh release create` 而不是第三方 action：
+#   只用官方 action + runner 自带的 gh CLI，不引第三方依赖、不用 PAT；
+#   `GITHUB_TOKEN` + `permissions: contents: write` 是 GitHub 文档里的标准做法，
+#   权限也只给到这一个 job。
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+# 最小权限：只让这个 job 能写 Release。别的都用默认的只读。
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    env:
+      # runner 是英文 Windows（cp1252），而脚本打印的全是中文。不设这个，
+      # 单测第一条 print 就会 UnicodeEncodeError。
+      PYTHONIOENCODING: utf-8
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      # 发版前先挡住明显坏掉的代码。tag 不会触发 ci.yml（那边只监听 branches），
+      # 所以这两步必须在这里再跑一遍。
+      - name: lint（ruff）
+        run: python -m ruff check .
+
+      - name: 纯函数单测
+        run: python app/tools/unit_test.py
+
+      # 版本号只有 `app/config.py` 一个来源，tag 是第二个来源——两者必须对得上，
+      # 否则会发出一个"文件名写着 2.4.0、exe 属性里是 2.3.1"的包，而且没人会发现。
+      - name: 校验 tag 与 APP_VERSION 一致
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          ver=$(python -c "from app.config import APP_VERSION; print(APP_VERSION)")
+          echo "tag=$tag  APP_VERSION=$ver"
+          if [ "$tag" != "$ver" ]; then
+            echo "::error::tag $GITHUB_REF_NAME 与 app/config.py 的 APP_VERSION=$ver 不一致"
+            exit 1
+          fi
+
+      - name: 生成图标与版本资源
+        run: |
+          python app/tools/make_icon.py
+          python app/tools/make_version_file.py
+
+      # 和 README / CONTRIBUTING 里的手动流程完全一致，只是路径换成 runner 上的绝对路径。
+      # Git Bash 里 $PWD 是 /d/... 这种 MSYS 形式，必须 cygpath 转一次，否则
+      # PyInstaller 会把路径拼成 \d\... 然后报 "Unable to find"。
+      - name: 打包 exe
+        shell: bash
+        run: |
+          ROOT=$(cygpath -m "$PWD")
+          python -m PyInstaller --noconfirm --clean --onefile --noconsole \
+            --name WallpaperPicker \
+            --icon "$ROOT/app/assets/icon.ico" \
+            --version-file "$ROOT/build/version_info.txt" \
+            --add-data "$ROOT/app/assets/icon.ico;app/assets" \
+            --collect-data certifi \
+            --distpath dist --workpath build --specpath build \
+            --collect-submodules PIL run.py
+
+      - name: 冒烟：产物在、版本号对
+        shell: bash
+        run: |
+          ls -l dist/
+          python -m app --version
+
+      - name: 生成 SHA256
+        shell: bash
+        run: |
+          cd dist
+          sha256sum WallpaperPicker.exe > WallpaperPicker.exe.sha256
+          cat WallpaperPicker.exe.sha256
+
+      # Release 正文从 CHANGELOG 里对应版本那一段抽出来——变更记录只有一份来源，
+      # 不用在 CHANGELOG 和 Release 里各写一遍（写两遍必然有一遍是过期的）。
+      - name: 生成 Release 说明
+        shell: bash
+        run: |
+          mkdir -p build
+          cat > build/_release_notes.py <<'PY'
+          import os
+          import pathlib
+          import re
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          ver = tag[1:] if tag.startswith("v") else tag
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(r"^## \[" + re.escape(ver) + r"\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                        text, re.S | re.M)
+          body = m.group(1).strip() if m else "详见 CHANGELOG.md。"
+          extra = """
+          ---
+
+          **系统要求**：Windows 10 / 11（x64），单文件免安装。
+
+          **网络**：中国大陆访问 wallhaven.cc 需要代理，程序默认跟随系统代理。
+
+          **未签名**：exe 没有代码签名，首次运行会被 SmartScreen 拦一下，
+          点「更多信息」→「仍要运行」。
+
+          **校验下载**：`sha256sum -c WallpaperPicker.exe.sha256`
+          """
+          pathlib.Path("release-notes.md").write_text(body + extra, encoding="utf-8")
+          PY
+          python build/_release_notes.py
+          echo "---- release-notes.md 前 20 行 ----"
+          head -20 release-notes.md
+
+      - name: 创建 Release 并上传产物
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/WallpaperPicker.exe#Windows x64 · 单文件免安装" \
+            "dist/WallpaperPicker.exe.sha256#SHA256 校验文件" \
+            --verify-tag \
+            --title "WallpaperPicker ${GITHUB_REF_NAME}" \
+            --notes-file release-notes.md

@@ -1,0 +1,79 @@
+name: Bug 报告
+description: 程序行为不对、报错、界面异常
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        贴日志前先看一眼：里面可能有你的 **wallhaven API Key**，请先删掉再贴。
+        使用问题（搜不到图、需要代理、退不回上一张）先看 README 的「常见问题」。
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: 界面标题栏、`WallpaperPicker.exe --version`，或右键 exe →「属性 → 详细信息」
+      placeholder: "2.4.0"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: 系统
+      description: Windows 版本 + 位数，例如 Windows 11 25H2 x64
+      placeholder: Windows 11 25H2 x64
+    validations:
+      required: true
+
+  - type: dropdown
+    id: network
+    attributes:
+      label: 网络环境
+      options:
+        - 直连
+        - 系统代理（Clash / v2ray 等）
+        - 程序设置里手动填了代理
+        - 不确定
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 实际看到的现象，以及你期望的结果
+      placeholder: 点「随机换一张」后状态栏一直停在"正在搜索"，没有新壁纸
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开程序
+        2. 搜索页输入 nature
+        3. 点「随机换一张」
+        4. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志
+      description: 位置 `%APPDATA%\auto_wallpaper\logs\wallpaper.log`，贴出错前后的若干行即可
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 确认
+      options:
+        - label: 我看过 README 的「常见问题」，不是已知情况
+          required: true
+        - label: 贴出的日志里没有我的 API Key
+          required: true
