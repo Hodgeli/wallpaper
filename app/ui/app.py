@@ -335,6 +335,9 @@ class WallpaperPickerApp(tk.Tk):
         **不落盘**（历史记录里读出来的老记录没有这个键）。
         这里用 `is False` 而不是 `not record.get(...)` 判，是为了兼容老记录和
         老调用点：缺键时按原来的行为弹，只有明确知道"没动桌面"才跳过。
+
+        打 **`LOW_SCORE_MAX` 分及以下**时，除了记分还会把这张撤掉（回退桌面 +
+        移入回收站）——见 `_discard_applied`。
         """
         if record.get("applied") is False:
             log.debug("本次是「仅下载」，没有应用壁纸，跳过打分窗")
@@ -343,49 +346,51 @@ class WallpaperPickerApp(tk.Tk):
             from .rating import prompt_rating as _prompt
 
             def _submitted(result: dict) -> None:
-                # 「换回上一张」是另一条语义：不是一次评分，而是把刚换上的这张
-                # 整个撤掉。走 _discard_applied，**不要**再走下面的 apply_rating——
-                # 那次跳过已经在 discard_wallpaper 里记过了，这里再记一次会重复。
-                if result.get("use_previous"):
-                    self._discard_applied(record)
+                # 记分 + 要不要撤图，全在 `service.handle_rating_result()` 里。
+                # **别再在这里重写一遍判定**：`--random` 那条路也要用同一份，
+                # 两处各写一次的话，改一处忘另一处就会变成"界面里删图、右键菜单里不删"。
+                from ..service import handle_rating_result
+                res = handle_rating_result(record, result, self.cfg)
+                if res["discarded"]:
+                    self._after_discard(record, res)
                     return
-                try:
-                    from ..prefs import apply_rating
-                    if apply_rating(record, result, self.cfg):
-                        if result.get("skipped"):
-                            self.set_status("已跳过打分", "muted")
-                        else:
-                            self.set_status("已记录评分，下次会更懂你", "ok")
-                except Exception as exc:      # noqa: BLE001
-                    log.error("应用评分失败：%s", exc)
+                if not res["recorded"]:
+                    return
+                if result.get("skipped"):
+                    self.set_status("已跳过打分", "muted")
+                else:
+                    self.set_status("已记录评分，下次会更懂你", "ok")
 
             _prompt(self, record, self.cfg, on_submit=_submitted)
         except Exception as exc:      # noqa: BLE001
             log.error("打分流程失败：%s", exc)
 
-    def _discard_applied(self, record: dict) -> None:
-        """打分窗里点了「换回上一张」：把刚换上的这张撤掉。
+    def _after_discard(self, record: dict, res: dict) -> None:
+        """撤图之后的**界面收尾**：撤角标 / 收历史行 / 状态栏收据。
 
-        真正的动作全在 `service.discard_wallpaper()` 里（桌面回退 → 记一次跳过 →
-        文件进回收站 → 撤回记录），两个调用点共用。这里只做**界面收尾**：
-            · 撤掉搜索页格子上的「已下载」角标和预览区的「已下载：」标签
-            · 把历史页那一行收回去
-            · 状态栏给一张收据（换回到哪张、文件有没有真进回收站）
+        动作本身（回退桌面 → 回收站 → 撤记录）在 `service.handle_rating_result()`
+        里做完了，这里只读 `res["outcome"]`。
+
+        两种入口的差别只在文案和"该不该删"：
+            · `reason == "reverted"`：用户点了「换回上一张」，复用图库老成员时不删文件；
+            · `reason == "low_score"`：打 ≤`LOW_SCORE_MAX` 分，评分已经记过，
+              复用老图也删。
 
         「仅下载」走不到这里——那条路 `record["applied"]` 是 False，打分窗的
         「换回上一张」本来就是灰的（见 `rating._can_use_previous`）。
         """
-        try:
-            from ..service import discard_wallpaper
-            outcome = discard_wallpaper(record, self.cfg)
-        except Exception as exc:      # noqa: BLE001 - 界面收尾绝不能炸
-            log.error("换回上一张失败：%s", exc)
-            self.set_status("换回上一张失败，详情见日志", "error")
-            return
+        outcome = res.get("outcome") or {}
+        low_score = res.get("reason") == "low_score"
+        score = float(res.get("score") or 0)
 
         if not outcome.get("rolled_back"):
-            # 正常路径下按钮是灰的，点不到；留个兜底，免得静默什么都不发生
-            self.set_status("回退栈里没有可用的上一张壁纸，这张保持不动", "warn")
+            # 回退栈空了（比如这是第一次换壁纸）。这时**不能删文件**：桌面还指着它。
+            if low_score:
+                self.set_status(
+                    f"已记录 {score:g} 分，但没有可回退的上一张，这张先留着"
+                    "（再换一张后会自动清掉低分图）", "warn")
+            else:
+                self.set_status("回退栈里没有可用的上一张壁纸，这张保持不动", "warn")
             return
 
         iid = str(record.get("id") or "")
@@ -407,18 +412,18 @@ class WallpaperPickerApp(tk.Tk):
                 log.warning("撤销历史记录失败：%s", exc)
 
         name = str(outcome.get("filename") or "上一张")
+        prefix = f"已记录 {score:g} 分" if low_score else "已换回上一张"
         if outcome.get("recycled"):
             self.set_status(
-                f"已换回上一张：{name}；刚下载的 {outcome.get('recycled_name')} "
-                f"已移入回收站", "ok")
-        elif record.get("fresh_download"):
+                f"{prefix}：{name}；{outcome.get('recycled_name')} 已移入回收站", "ok")
+        elif record.get("fresh_download") or low_score:
             # 想删但没删成（路径不在保存目录里 / 回收站不可用）。说清楚，
             # 免得用户以为盘上那张已经没了。
-            self.set_status(f"已换回上一张：{name}；刚下载的文件没能移入回收站，"
-                            f"仍留在图库里", "warn")
+            self.set_status(f"{prefix}：{name}；文件没能移入回收站，仍留在图库里",
+                            "warn")
         else:
             # 复用本地已有文件时本来就不该删，不算异常，别吓人
-            self.set_status(f"已换回上一张：{name}", "ok")
+            self.set_status(f"{prefix}：{name}", "ok")
 
     def backfill_meta(self) -> None:
         """给历史记录补详情字段（标签/作者/浏览数/分辨率）。后台执行不阻塞界面。"""

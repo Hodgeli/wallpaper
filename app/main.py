@@ -16,7 +16,14 @@ import io
 import logging
 import sys
 
-from .config import APP_NAME, APP_VERSION, LOG_DIR, as_int, ensure_dirs, get_config
+from .config import (
+    APP_NAME,
+    APP_VERSION,
+    LOG_DIR,
+    as_int,
+    ensure_dirs,
+    get_config,
+)
 from .logsetup import setup_logging
 from .store import get_store
 
@@ -144,22 +151,26 @@ def _maybe_prompt_rating(record: dict, *, silent: bool = False) -> None:
 
         def _submitted(result: dict) -> None:
             try:
-                if result.get("use_previous"):
-                    # 用户点了「换回上一张」。这条路没有界面，所以只做动作、把结果
-                    # 写日志：桌面换回上一张 + 刚下的那张进回收站 + 撤回记录 +
-                    # 记一次跳过（最后这步在 discard_wallpaper 里做，**不要**再调
-                    # apply_rating，会重复记一笔）。
-                    from .service import discard_wallpaper
-                    outcome = discard_wallpaper(record, cfg)
+                # 记分 + 要不要撤图，和界面共用 `service.handle_rating_result()`。
+                # 这条路没有状态栏，收据只能写日志。
+                from .service import handle_rating_result
+                res = handle_rating_result(record, result, cfg)
+                outcome = res.get("outcome") or {}
+                if res["reason"] == "reverted":
                     if outcome.get("rolled_back"):
                         logger.info("已换回上一张：%s（丢弃 %s）",
                                     outcome.get("filename"),
                                     outcome.get("recycled_name") or "（未删文件）")
                     else:
                         logger.warning("请求换回上一张，但回退栈里没有可用的壁纸，未做改动")
-                    return
-                from .prefs import apply_rating
-                apply_rating(record, result, cfg)
+                elif res["reason"] == "low_score":
+                    if outcome.get("rolled_back"):
+                        logger.info("已记录 %g 分：换回上一张 %s（丢弃 %s）",
+                                    res["score"], outcome.get("filename"),
+                                    outcome.get("recycled_name") or "（未删文件）")
+                    else:
+                        logger.warning("已记录 %g 分，但没有可回退的上一张，文件保留",
+                                       res["score"])
             except Exception as exc:      # noqa: BLE001
                 logger.error("记录评分失败：%s", exc)
             finally:

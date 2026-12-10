@@ -931,15 +931,17 @@ class SearchTab(ttk.Frame):
     def _on_apply_ok(self, record: dict) -> None:
         self._set_busy(False)
         self.app.set_progress(None)
+        # 打分窗**先弹**（2026-12-10）。以前它在最后，前面还要打角标、插历史行、
+        # 改状态栏——那些都是"事后记录"，而打分窗是"你刚看到这张图"的即时反馈。
+        # 壁纸已经换好了，让人多等哪怕几百毫秒都会觉得"它没反应"。
+        # 内部保证不抛异常，所以放最前面也是安全的。
+        self.app.prompt_rating(record)
         self.grid_view.mark_downloaded(str(record.get("id")))
         if self._selected and str(self._selected.get("id")) == str(record.get("id")):
             self.preview.mark_downloaded(str(record.get("id") or ""),
                                          str(record.get("filename") or ""))
         self.app.set_status(f"完成：{record.get('filename')}", "ok")
         self.app.add_history_record(record)
-        # 打分弹窗。放在最后、且内部保证不抛异常——壁纸已经换好了，
-        # 打分这一步出任何问题都不该影响这个事实。
-        self.app.prompt_rating(record)
 
     def _on_apply_err(self, exc: Exception) -> None:
         self._set_busy(False)

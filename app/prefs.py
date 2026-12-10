@@ -73,6 +73,34 @@ EXPLORE_THEME_MIN_COUNT = 3      # 而且至少要有这么多个有效样本，
 EXPLORE_STYLE_MAX_AVG = 5.5      # 风格均分不超过它算"你不喜欢的"
 EXPLORE_STYLE_MAX_COUNT = 1.0    # 样本少于这个数算"你还没试过的"（一样值得探索）
 
+# 「按偏好优化默认关键词」用的候选词表（2026-12-10 加）。
+#
+# ⚠️ 为什么**必须人工维护**、不能直接从 `theme_stats` / `style_stats` 里挑词：
+# tag 里有一大半是"描述这张图"而不是"能拿来搜的词"——`smiling`（7.55 分）、
+# `centered`（7.03）、`ArtStation`、`watermarked`、`signature`、`standing`。
+# 它们均分很高（因为多半出现在好图上），但拿去做搜索关键词只会搜出一堆废图，
+# 甚至 `watermarked` 会**专门搜出带水印的图**。所以这里只放"确定能被 wallhaven
+# 当搜索词用、且语义上值得要"的词，评分只用来给它们排序。
+SEARCHABLE_TAGS: tuple[str, ...] = (
+    # 动漫 / 二次元（本机统计里最强的一档）
+    "anime", "anime girls", "anime landscape", "manga", "studio ghibli", "one piece",
+    # 赛博 / 科幻
+    "cyberpunk", "cyberpunk anime", "sci-fi", "futuristic", "robot", "mecha",
+    "steampunk", "space", "nebula", "planet", "stars", "spaceship",
+    # 自然 / 风景
+    "nature", "landscape", "mountains", "forest", "trees", "sky", "clouds",
+    "snow", "winter", "autumn", "ocean", "lake", "river", "water", "sunset",
+    "sunrise", "night", "aurora", "milky way", "desert", "flowers", "rain",
+    # 城市 / 建筑
+    "city", "cityscape", "city lights", "architecture", "abstract",
+    # 画法 / 风格
+    "minimalism", "monochrome", "digital art", "concept art", "watercolor",
+    "pixel art", "photography", "long exposure", "macro", "video game art",
+    # 其他常见题材
+    "cat", "dog", "animals", "birds", "portrait", "samurai", "sword", "fantasy",
+)
+
+
 # 语料 / 偏好统计的默认值都从 DEFAULT_CONFIG 取，**不再各写一份**。
 # 以前 DEFAULT_CONFIG、PrefParams、设置页面板三处各写一遍默认值，改一处
 # 另外两处不报错、只是静默不一致（见 docs/fixed-defects.md D11）。
@@ -530,12 +558,10 @@ def fit_score_cached(dimension_x: Any, dimension_y: Any,
 
 
 _monitor_cache: list[dict] | None = None
-
-
-def reset_monitor_cache() -> None:
-    """显示器配置变了之后调一次（换屏 / 改分辨率）。"""
-    global _monitor_cache
-    _monitor_cache = None
+# 显示器列表只缓存一次（进程生命周期内）。换屏 / 改分辨率之后要重启程序——
+# 原来有个 `reset_monitor_cache()` 是干这个的，但**从来没有人调用**，
+# 留着只会让人以为"这里会跟着变"。真要支持热插拔，得在 UI 那边监听显示变更，
+# 而不是留一个没人调的复位函数。
 
 
 # --------------------------------------------------------------------- 配置读取
@@ -1851,6 +1877,122 @@ def preview_top(cfg: Config, kind: str = "theme", limit: int = 8,
     except Exception as exc:      # noqa: BLE001
         log.warning("读取偏好统计失败：%s", exc)
         return []
+
+
+def suggest_keywords(pool: Iterable[str], cfg: Config | None = None, *,
+                     prefs: PreferenceStore | None = None,
+                     keep_score: float = 5.5,
+                     add_score: float = 5.8,
+                     min_count: float = 2.0,
+                     limit: int = 18) -> dict[str, list[str]]:
+    """按当前学到的偏好给「默认关键词」做一次体检（2026-12-10 加）。
+
+    三件事，对应"扩充 / 去低分 / 按高分属性补词"：
+
+    * **去低分**：现有的词如果学过、而且衰减后均分低于 `keep_score`，就淘汰。
+      **没学过的词一律保留**——用户自己填的词不该被一个还没数据的系统删掉。
+    * **补新词**：从 `SEARCHABLE_TAGS` 里挑"不在现有列表里、学过、均分 ≥ `add_score`、
+      样本 ≥ `min_count`"的，按均分降序补进去，补到 `limit` 为止。
+    * **兜底**：淘汰完一个不剩就按均分取前 3 个留着——关键词列表空掉会让
+      「随机换一张」回落到内置分类，等于把用户的选择整个抹掉。
+
+    返回 `{"keep": [...], "drop": [...], "add": [...], "keywords": [...]}`，
+    前三个键是给界面说"我做了什么"用的，`keywords` 才是结果。
+
+    **只算不写**：落不落盘由调用方决定（设置页是"填进输入框，等用户点保存"）。
+    """
+    try:
+        cfg = cfg or get_config()
+        store = prefs if prefs is not None else get_prefs()
+        p = PrefParams(cfg)
+        now = datetime.now()
+
+        # 两张小写索引。为什么要分开：`keyword_stats` 说的是"用这个词搜出来的图
+        # 你打了几分"，主题 / 风格层说的是"带这个标签的图你打了几分"——同一个词
+        # 两边可能差很远（本机 `nature` 关键词 3.81、主题 6.14）。
+        #
+        #   · 判断**现有的词该不该留**：要的是关键词层的证据（它是"这个词产出的结果"）；
+        #   · 判断**要不要补一个新词**：关键词层只有 1 个样本时太薄，退回标签统计
+        #     （`cyberpunk` 搜过一次 5.9，但带这个标签的 13 张图均分 7.58——后者更可信）。
+        #
+        # 建索引而不是逐个 `table.get(lowered)`，是因为 `keyword_stats` 的键是
+        # **原样大小写**（`Game of Thrones` / `one piece`），直接拿小写去查会漏。
+        tag_index: dict[str, tuple[float, float]] = {}
+        for table in (store.theme_stats, store.style_stats):
+            for name, stat in table.items():
+                if stat.count <= 0:
+                    continue
+                key = str(name).strip().lower()
+                val = (store.decayed(stat, p, now), float(stat.raw_count))
+                prev = tag_index.get(key)
+                if prev is None or val[0] > prev[0]:
+                    tag_index[key] = val
+        kw_index = {
+            str(name).strip().lower(): (store.decayed(stat, p, now),
+                                        float(stat.raw_count))
+            for name, stat in store.keyword_stats.items() if stat.count > 0
+        }
+
+        def kw_score_of(name: str) -> tuple[float, float] | None:
+            """关键词层：(均分, 样本数)；没搜过返回 None。"""
+            return kw_index.get(name.strip().lower())
+
+        def tag_score_of(name: str) -> tuple[float, float] | None:
+            """标签层（主题 / 风格）：(均分, 样本数)；没出现过返回 None。"""
+            return tag_index.get(name.strip().lower())
+
+        current: list[str] = []
+        seen: set[str] = set()
+        for raw in pool or ():
+            word = str(raw or "").strip()
+            key = word.lower()
+            if not word or key in seen:
+                continue
+            seen.add(key)
+            current.append(word)
+
+        keep: list[str] = []
+        drop: list[str] = []
+        for word in current:
+            got = kw_score_of(word) or tag_score_of(word)
+            # 三种情况都留着：
+            #   · 没数据 —— 判断不了，这是用户自己填的词，不该被无数据的系统删掉；
+            #   · 均分够高 —— 它确实产出过好图；
+            #   · 样本只有 1 个 —— 一次评分说明不了什么，删了可能误伤。
+            if got is None or got[0] >= keep_score or got[1] < 2:
+                keep.append(word)
+            else:
+                drop.append(word)
+
+        if not keep:
+            # 全被淘汰了：按均分留下最好的 3 个，别让列表变空
+            ranked = sorted(((kw_score_of(w) or tag_score_of(w) or (0.0, 0.0))[0], w)
+                            for w in current)
+            keep = [w for _s, w in ranked[-3:]][::-1]
+
+        # 候选**先全部收集、再按均分排序、最后截断**。不能边扫边截：
+        # `SEARCHABLE_TAGS` 的顺序是"人工分类顺序"，按那个顺序截断会把
+        # 均分更高的词挤掉（`cityscape` 6.05 就被排在前面的 `city` 5.98 顶掉了）。
+        candidates: list[tuple[float, str]] = []
+        for word in SEARCHABLE_TAGS:
+            key = word.lower()
+            if key in seen:
+                continue
+            kw = kw_score_of(word)
+            got = kw if kw is not None and kw[1] >= min_count else tag_score_of(word)
+            if got is None or got[1] < min_count or got[0] < add_score:
+                continue
+            seen.add(key)
+            candidates.append((got[0], word))
+        candidates.sort(key=lambda x: (-x[0], x[1]))
+        add = [w for _s, w in candidates[:max(0, max(1, limit) - len(keep))]]
+
+        return {"keep": keep, "drop": drop, "add": add,
+                "keywords": keep + add}
+    except Exception as exc:      # noqa: BLE001 - 这是建议，失败不该影响任何事
+        log.warning("生成关键词建议失败：%s", exc)
+        return {"keep": list(pool or []), "drop": [], "add": [],
+                "keywords": list(pool or [])}
 
 
 # --------------------------------------------------------------------- 接口

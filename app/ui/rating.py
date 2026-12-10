@@ -18,7 +18,7 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Any
 
-from ..config import Config, as_int
+from ..config import LOW_SCORE_MAX, Config, as_int
 from ..logsetup import get_logger
 from .theme import mono_font, palette
 
@@ -136,6 +136,18 @@ class RatingDialog(tk.Toplevel):
                 style="Hint.TLabel", wraplength=380, justify="left",
             ).pack(anchor="w", pady=(0, 8))
 
+        # 上游挂了、从本地图库换了一张时，**必须说明原因**（2026-12-10 加）。
+        # 不说的话用户会以为"随机换一张"坏了：明明点了换新的，出来的却是以前见过的图，
+        # 于是这一分打的是情绪，不是这张图——那还不如不问。
+        reason = str(self.record.get("_fallback_reason") or "")
+        if reason:
+            ttk.Label(
+                outer,
+                text=f"⚠ 这次没能下载新壁纸（{reason}），桌面换成了本地图库里的这张。"
+                     "这一分同样计入偏好学习。",
+                foreground=pal["warn"], wraplength=380, justify="left",
+            ).pack(anchor="w", pady=(0, 8))
+
         # ---- 三档快选：**点一下就完事**（2026-09-24 加，见 fixed-defects.md N6）
         #
         # 这是全程序最高频的交互，而"用鼠标精确拖 Tk 滑块"在 Windows 上手感很差。
@@ -151,6 +163,16 @@ class RatingDialog(tk.Toplevel):
                 command=lambda s=score: self._on_quick(s),
             ).pack(side="left", expand=True, fill="x",
                     padx=(0 if i == 0 else 6, 0))
+
+        # 打低分的后果要**先说清楚**（2026-12-10 加）。它会回退桌面 + 删文件，
+        # 属于破坏性动作；不说一声就"点一下东西没了"，比多做一步确认更糟。
+        # 只在真能回退时提示——回退栈空的时候低分只会记进偏好，不会删任何东西。
+        if self._can_use_previous:
+            ttk.Label(
+                outer,
+                text=f"给 {LOW_SCORE_MAX:g} 分及以下会自动换回上一张，并把这张移入回收站。",
+                style="Hint.TLabel", wraplength=380, justify="left",
+            ).pack(anchor="w", pady=(0, 8))
 
         # ---- 微调（默认收起）：总分 + 风格 / 主题
         #
@@ -541,6 +563,15 @@ def prompt_rating(master: tk.Misc, record: dict[str, Any], cfg: Config,
             can_use_previous=_can_use_previous(record),
         )
         _current = dlg
+        # 让窗口**当场**画出来。调用方（搜索页）紧接着还要更新历史表格、
+        # 给格子打「已下载」角标、改状态栏——那些都不该排在"你刚看到一张图"
+        # 的反馈前面。`update_idletasks()` 只处理几何/重绘，不会重入事件循环，
+        # 比 `update()` 安全。
+        try:
+            dlg.update_idletasks()
+            dlg.lift()
+        except tk.TclError:
+            pass
         return dlg
     except Exception as exc:      # noqa: BLE001
         log.error("打分弹窗创建失败，跳过本次打分：%s", exc)

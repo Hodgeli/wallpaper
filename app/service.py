@@ -19,7 +19,13 @@ from .api import (
     WallhavenClient,
     WallpaperError,
 )
-from .config import FALLBACK_KEYWORDS, Config, as_int, get_config
+from .config import (
+    FALLBACK_KEYWORDS,
+    LOW_SCORE_MAX,
+    Config,
+    as_int,
+    get_config,
+)
 from .images import Downloader, cleanup_empty_dirs
 from .logsetup import get_logger
 from .naming import guess_ext, target_path
@@ -39,6 +45,11 @@ BytesCb = Callable[[int, int], None]
 
 # 「默认关键词」的分隔符：中英文逗号、顿号、分号、换行都认
 KEYWORD_SPLIT = re.compile(r"[,，、;；\r\n]")
+
+# 低分线 `LOW_SCORE_MAX` 定义在 `config` 里（打分窗也要用它写提示文案）。
+# 打到这个分数及以下的壁纸：
+#   · 打分当场就回退桌面 + 把这张丢进回收站（`discard_wallpaper(force_delete=True)`）；
+#   · 历史遗留的低分图靠 `purge_low_rated()` 批量清。
 
 # 这些错误说明**上游整体不可用**，换个页码再搜一次不可能有不同结果。
 # 撞上就立刻停手，别再跑完剩下的尝试次数。
@@ -401,7 +412,9 @@ def discard_wallpaper(record: dict[str, Any], cfg: Config, *,
                       history: WallpaperHistory | None = None,
                       store: DownloadStore | None = None,
                       prefs: Any = None,
-                      on_stage: ProgressCb | None = None) -> dict[str, Any]:
+                      on_stage: ProgressCb | None = None,
+                      record_feedback: bool = True,
+                      force_delete: bool = False) -> dict[str, Any]:
     """「换回上一张」：把刚换上的这张撤掉，桌面退回上一张。
 
     打分窗和 `--random` 的打分窗共用这一个入口，所以它必须能脱离界面运行——
@@ -417,6 +430,16 @@ def discard_wallpaper(record: dict[str, Any], cfg: Config, *,
        删掉等于顺手毁掉用户早就存着的图。
     4. **丢成功了才**把记录从图库里移除。丢失败就留着记录，否则文件还在盘上、
        库里却没它了，下次会被当成新图重新下载一份。
+
+    两个 2026-12-10 加的开关（**默认值等于老行为**）：
+
+    `record_feedback=False` —— 调用方已经记过这次评分了（低分自动丢弃那条路：
+      用户打的分已经进了统计，再补一条 `rejected` 就是同一件事记两遍，
+      会把这张图对偏好的影响放大一倍）。跳过第 2 步，其余照旧。
+
+    `force_delete=True` —— 复用本地已有文件也删（低分清理那条路：用户明确说
+      "这张 2 分"，那就不该因为是图库老成员就留着。原来的"复用不删"是给
+      「换回上一张」用的——那次动作没产生新文件，删掉是误伤）。
 
     **不抛异常**，结果全从返回字典里读：
         rolled_back     桌面有没有真的换回去（False 时后面几项必然都是 False）
@@ -447,12 +470,13 @@ def discard_wallpaper(record: dict[str, Any], cfg: Config, *,
     out["rolled_back"] = True
     out["path"] = str(back.get("path") or "")
     out["filename"] = str(back.get("filename") or "")
-    _record_rejection(record, cfg, prefs)
+    if record_feedback:
+        _record_rejection(record, cfg, prefs)
 
     iid = str(record.get("id") or "")
     target = Path(str(record.get("path") or ""))
 
-    if not record.get("fresh_download"):
+    if not record.get("fresh_download") and not force_delete:
         log.info("这张是复用本地已有文件，回退但不删文件：%s", target)
         return out
 
@@ -530,13 +554,19 @@ def local_library_pick(store: DownloadStore,
 
 def _apply_local_fallback(cfg: Config, store: DownloadStore,
                           on_stage: ProgressCb | None = None,
-                          *, exclude: set[str] | None = None) -> dict[str, Any] | None:
+                          *, exclude: set[str] | None = None,
+                          reason: str = "") -> dict[str, Any] | None:
     """上游不可用时，退回本地图库换一张。任何失败都回 None，让调用方照常报错。
 
     这条路径是**纯本地**的：不碰网络，所以哪怕代理挂了、wallhaven 宕机，
     也一定能把壁纸换掉。代价是换到的不是新图，所以默认关闭
     （配置项 `offline_fallback`）——「换一张新的」和「换回旧的」是两种意图，
     不能替用户做主。
+
+    `reason` 是给**打分窗**看的一句话（"wallhaven 不可用（network）"）。
+    这条路同样会弹打分窗——桌面确实换了，用户也确实看到了这张图，该问就得问；
+    但如果不说明"这是本地的旧图、不是新下载的"，用户会以为随机换一张失灵了，
+    打的分也就带着情绪（2026-12-10 加）。
     """
     try:
         rec = local_library_pick(store, exclude=exclude)
@@ -556,6 +586,9 @@ def _apply_local_fallback(cfg: Config, store: DownloadStore,
         # 那是对的：这张图本来就在图库里，不是这次产生的。
         out["applied"] = True
         out["fresh_download"] = False
+        # 这个键只活在返回值里（和 `_explore` / `_explore_pair` 同一个套路）：
+        # 落盘就成了"这张图永远是从本地退回来的"，下次读出来是错的。
+        out["_fallback_reason"] = reason or "wallhaven 暂时不可用"
         return out
     except Exception as exc:          # noqa: BLE001 - 回退失败也不能盖掉原始错误
         log.warning("本地图库回退失败：%s", exc)
@@ -717,7 +750,10 @@ def random_wallpaper(cfg: Config | None = None, *,
     if (apply and allow_local_fallback and isinstance(last_error, WallpaperError)
             and last_error.kind in UPSTREAM_DOWN_KINDS):
         record = _apply_local_fallback(
-            cfg, store, on_stage, exclude={get_current_wallpaper()})
+            cfg, store, on_stage, exclude={get_current_wallpaper()},
+            # 原因写清楚：打分窗要把它原样告诉用户（"为什么给我看旧图"）。
+            reason=f"wallhaven 不可用（{last_error.kind}）",
+        )
         if record is not None:
             return record
 
@@ -878,6 +914,188 @@ def delete_wallpaper(record: dict[str, Any], cfg: Config) -> None:
     if not move_to_recycle_bin(path):
         raise WallpaperError(f"文件没能移入回收站（可能被占用、或磁盘只读）：{path}")
     cleanup_empty_dirs(cfg.save_dir, path.parent)
+
+
+# --------------------------------------------------------------------- 打分结果
+def is_low_score(result: dict[str, Any]) -> bool:
+    """这次打分算不算"不要了"（≤ `LOW_SCORE_MAX`）。
+
+    跳过不算，读不出来也不算——判不了就当正常评分，别替用户删东西。
+    """
+    if not isinstance(result, dict) or result.get("skipped"):
+        return False
+    try:
+        return float(result.get("total")) <= LOW_SCORE_MAX
+    except (TypeError, ValueError):
+        return False
+
+
+def handle_rating_result(record: dict[str, Any], result: dict[str, Any],
+                         cfg: Config, *, prefs: Any = None) -> dict[str, Any]:
+    """把打分窗的 `result` 变成"记分 + 必要时撤图"。
+
+    **GUI（`ui/app.py`）和 `--random`（`main.py`）共用这一份。** 以前两个入口各写
+    一遍这个判断，改一处忘另一处就会出现"界面里打 2 分会删图、右键菜单里打 2 分
+    不删"——而且不报错、日志里也看不出来，只有用户能发现。撤图这条路上还牵着
+    `record_feedback` / `force_delete` 两个开关，重复实现迟早会漂。
+
+    三种结果：
+      · `use_previous`（点了「换回上一张」）→ 撤图，记一次 `rejected` 弱负反馈；
+      · 普通评分 ≤ `LOW_SCORE_MAX` → **先记分再撤图**，且不再补 `rejected`
+        （同一件事记两遍会把这张图的影响放大一倍）；
+      · 其余 → 只记分。
+
+    返回：
+        recorded  偏好层有没有真的吃下这次结果（`pref_enabled` 关掉时是 False）
+        discarded 有没有走到"撤图"这一步（**回退栈空时也是 True**，看 outcome 判）
+        reason    "reverted" / "low_score" / ""
+        score     这次的分数（没打就是 0）
+        outcome   `discard_wallpaper()` 的返回；没撤图时是 None
+
+    **不抛异常**——调用点在"壁纸已经换好了"之后。
+    """
+    out: dict[str, Any] = {"recorded": False, "discarded": False, "reason": "",
+                           "score": 0.0, "outcome": None}
+    try:
+        if result.get("use_previous"):
+            out["discarded"] = True
+            out["reason"] = "reverted"
+            out["outcome"] = discard_wallpaper(record, cfg, prefs=prefs)
+            # 撤图这条路上 `discard_wallpaper` 会自己记 `rejected`——但它只在
+            # **回退成功之后**才记（回退失败就到此为止），所以这里按结果如实写。
+            out["recorded"] = bool((out["outcome"] or {}).get("rolled_back"))
+            return out
+
+        from .prefs import apply_rating
+        if not apply_rating(record, result, cfg, prefs=prefs):
+            return out
+        out["recorded"] = True
+        out["score"] = float(result.get("total") or 0)
+
+        if is_low_score(result):
+            out["discarded"] = True
+            out["reason"] = "low_score"
+            out["outcome"] = discard_wallpaper(record, cfg, prefs=prefs,
+                                               record_feedback=False,
+                                               force_delete=True)
+        return out
+    except Exception as exc:      # noqa: BLE001 - 打分是附加动作，绝不能连累壁纸
+        log.error("处理评分结果失败：%s", exc)
+        return out
+
+
+# --------------------------------------------------------------------- 低分清理
+def low_rated_ids(prefs: Any, threshold: float = LOW_SCORE_MAX) -> list[str]:
+    """从评分明细里挑出**打过低分**（总分 ≤ threshold）的图片 id。
+
+    去重、保持首次出现顺序。读不到评分明细就返回空列表——这个函数只服务
+    "清理低分壁纸"这一个动作，读不到等于没什么可清，不该抛异常。
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for row in getattr(prefs, "ratings", None) or ():
+        if not isinstance(row, dict):
+            continue
+        if row.get("skipped"):
+            continue
+        try:
+            total = float(row.get("total"))
+        except (TypeError, ValueError):
+            continue
+        if total > float(threshold):
+            continue
+        iid = str(row.get("image_id") or "").strip()
+        if iid and iid not in seen:
+            seen.add(iid)
+            out.append(iid)
+    return out
+
+
+def purge_low_rated(cfg: Config, *, threshold: float = LOW_SCORE_MAX,
+                    store: DownloadStore | None = None, prefs: Any = None,
+                    on_progress: ProgressCb | None = None) -> dict[str, Any]:
+    """把**已经打过低分**的本地壁纸批量移入回收站，并撤掉下载记录。
+
+    用户提的"删除本地的低分壁纸，即 2 分及以下的壁纸"（2026-12-10）。
+    打分窗里当场打低分的那张会立刻被丢掉，但历史上攒下来的低分图还在盘上，
+    这个函数就是那把扫帚。
+
+    四条护栏，缺一条都可能删错东西：
+
+    * **只认评分明细里的 id**，不按文件名猜。明细是"用户真的给过这个分"的唯一证据。
+    * **桌面正在用的那张跳过**（`skipped_current`）。删了它，桌面会指向一个不存在的
+      文件，而且没有任何提示。
+    * **必须在保存目录里**（`_inside_save_dir`）。记录里的 `path` 是会被改坏的数据。
+    * **移入回收站，不是永久删除**。误删了还能自己捞回来。
+
+    不抛异常；结果全在返回字典里：
+        total / deleted / missing / skipped_current / failed / errors
+    """
+    db = get_store() if store is None else store
+    if prefs is None:
+        try:
+            from .prefs import get_prefs
+            prefs = get_prefs()
+        except Exception as exc:      # noqa: BLE001 - 读不到就没什么可清
+            log.warning("读取偏好数据失败，无法清理低分壁纸：%s", exc)
+            prefs = None
+
+    stats: dict[str, Any] = {"total": 0, "deleted": 0, "missing": 0,
+                             "skipped_current": 0, "failed": 0, "errors": []}
+    ids = low_rated_ids(prefs, threshold)
+    stats["total"] = len(ids)
+    if not ids:
+        return stats
+
+    try:
+        current = get_current_wallpaper()
+    except Exception:                 # noqa: BLE001 - 读不到就当没有当前壁纸
+        current = ""
+
+    for idx, iid in enumerate(ids, 1):
+        rec = db.get(iid)
+        if not rec:
+            # 明细里有、图库里没有：那张图在「换回上一张」时已经被丢掉了。
+            stats["missing"] += 1
+            continue
+        path = Path(str(rec.get("path") or ""))
+        if current and path and same_path(path, current):
+            stats["skipped_current"] += 1
+            log.info("低分壁纸正在桌面上，这次先不动它：%s", path)
+            continue
+        if not path.is_file():
+            stats["missing"] += 1
+            # 文件早就没了，记录留着只会在历史页显示成「已丢失」，顺手收掉
+            try:
+                db.remove(iid)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("撤掉已失效记录失败：%s", exc)
+            continue
+        if not _inside_save_dir(path, cfg.save_dir):
+            stats["failed"] += 1
+            stats["errors"].append(f"{path.name}：不在保存目录里，未删除")
+            log.warning("低分壁纸不在保存目录里，跳过：%s（保存目录 %s）",
+                        path, cfg.save_dir)
+            continue
+        if on_progress:
+            on_progress(f"清理低分壁纸 {idx}/{len(ids)}：{path.name}")
+        if not move_to_recycle_bin(path):
+            stats["failed"] += 1
+            stats["errors"].append(f"{path.name}：移入回收站失败")
+            continue
+        try:
+            cleanup_empty_dirs(cfg.save_dir, path.parent)
+        except Exception as exc:      # noqa: BLE001 - 清目录失败不影响结果
+            log.warning("清理空目录失败：%s", exc)
+        try:
+            db.remove(iid)
+            stats["deleted"] += 1
+        except Exception as exc:      # noqa: BLE001 - 文件已进回收站，这是收尾
+            stats["failed"] += 1
+            stats["errors"].append(f"{path.name}：撤记录失败（{exc}）")
+
+    log.info("低分壁纸清理完成：%s", {k: v for k, v in stats.items() if k != "errors"})
+    return stats
 
 
 # --------------------------------------------------------------------- 迁移保存目录

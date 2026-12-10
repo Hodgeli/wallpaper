@@ -41,12 +41,17 @@ _kernel32.GetTickCount64.argtypes = []
 _kernel32.GetTickCount64.restype = ctypes.c_uint64
 
 SM_CXSCREEN, SM_CYSCREEN = 0, 1
-SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
-SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 78, 79
-SM_CMONITORS = 80
 
 SPI_SETDESKWALLPAPER = 20
 SPIF_UPDATEINIFILE = 0x01
+# ⚠️ 不要用 `SPIF_SENDWININICHANGE`（2026-12-10 实测）。它是**同步广播**
+# `WM_SETTINGCHANGE` 给所有顶层窗口并等它们处理完——本机实测这一位让
+# `SystemParametersInfoW` 从 **0.3ms 变成 13.2 秒**（三次数值：13225/13293/13113ms）。
+# 这 13 秒里壁纸**已经换好了**（`IDesktopWallpaper.GetWallpaper` 与桌面像素都验证过），
+# 用户看到的是"图换了，打分窗半天不出来"。
+# 只带 `SPIF_UPDATEINIFILE` 时：调用 0.3ms 返回，COM 读到的三块屏壁纸全部更新，
+# 用 `PrintWindow` 抓 WorkerW 的像素均值从 (53,35,74) 变成 (124,86,78) —— 确实重绘了。
+# 广播那一位只影响"别的程序知不知道设置变了"，跟壁纸本身无关。
 SPIF_SENDWININICHANGE = 0x02
 
 _DESKTOP_KEY = r"Control Panel\Desktop"
@@ -173,11 +178,6 @@ def describe_displays() -> str:
     return "；".join(parts) + f"　→ 自适应取值 {w}x{h}"
 
 
-def virtual_screen() -> tuple[int, int]:
-    return (_user32.GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            _user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
-
-
 # --------------------------------------------------------------------- 光标在哪块屏
 class _POINT(ctypes.Structure):
     _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
@@ -258,7 +258,9 @@ def set_wallpaper(path: str | os.PathLike, fill_mode: str = "fill") -> None:
 
     ok = _user32.SystemParametersInfoW(
         SPI_SETDESKWALLPAPER, 0, ctypes.c_wchar_p(str(p)),
-        SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE,
+        # 只写用户配置、不广播。见文件顶部 `SPIF_SENDWININICHANGE` 那段的实测数据：
+        # 带上广播这一位，这一步会同步卡 13 秒，而壁纸其实早就换好了。
+        SPIF_UPDATEINIFILE,
     )
     if not ok:
         # 这个 errno 现在是真的了（见 `_win_dll`）。API 失败时不总是设置 last error，

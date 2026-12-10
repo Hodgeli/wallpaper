@@ -12,6 +12,7 @@ from ..config import (
     CONFIG_PATH,
     FILL_LABEL_TO_KEY,
     FILL_MODE_LABELS,
+    LOW_SCORE_MAX,
     NAMING_LABEL_TO_KEY,
     NAMING_MODES,
     QUICK_TAGS,
@@ -24,7 +25,7 @@ from ..config import (
 )
 from ..images import cache_size_mb, clear_cache, evict_cache
 from ..logsetup import get_logger
-from ..service import migrate_wallpapers
+from ..service import migrate_wallpapers, split_keywords
 from ..winwall import auto_resolution_text, describe_displays, open_in_explorer
 from .prefs_panel import PrefsPanel
 
@@ -58,6 +59,9 @@ class SettingsTab(ttk.Frame):
         self.ui.on("migrate_err", self._on_migrate_err)
         # 迁移的**数值进度**（backlog #24）。以前只有文本，进度条停在 0.1 不动。
         self.ui.on("migrate_progress", self._on_migrate_progress)
+        # 低分壁纸清理（2026-12-10）：删文件在后台跑，别让界面卡住
+        self.ui.on("purge_low_ok", self._on_purge_low_ok)
+        self.ui.on("purge_low_err", self._on_purge_low_err)
 
     def cancel_pending_timers(self) -> None:
         """关窗时取消还没触发的定时器。
@@ -131,6 +135,11 @@ class SettingsTab(ttk.Frame):
         self.var_keyword = tk.StringVar()
         ttk.Entry(g2, textvariable=self.var_keyword).grid(row=0, column=1, sticky="ew",
                                                           pady=8, padx=(0, 10))
+        # 按偏好体检关键词（2026-12-10）。只**填进输入框**、不直接保存——
+        # 这是"建议"，用户看过之后再点「保存设置」，否则改错了都不知道改了什么。
+        ttk.Button(g2, text="按偏好优化",
+                   command=self._optimize_keywords).grid(row=0, column=2,
+                                                         sticky="w", pady=8, padx=(0, 10))
         ttk.Label(g2, text="可填多个，用逗号隔开（如 cyberpunk, anime, space）。"
                            "「随机换一张」每次从里面随机取一个，搜索页关键词框留空时也这样。\n"
                            "整个留空时回落到内置分类（nature、cyberpunk…）。"
@@ -310,6 +319,22 @@ class SettingsTab(ttk.Frame):
                            "（它的每个任务都可能解码图片）；这一项改了要重启程序生效。",
                   style="Hint.TLabel", wraplength=700, justify="left").grid(
             row=4, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 10))
+
+        # ---- 清理低分壁纸（2026-12-10）
+        # 打分窗里打 ≤2 分的那张会当场被丢掉，但**历史**攒下来的低分图还在盘上，
+        # 所以这里给一把扫帚。不做成自动执行：删文件这种事，得用户自己点。
+        ttk.Label(g5, text="低分壁纸").grid(row=5, column=0, sticky="w", padx=10,
+                                            pady=(0, 8))
+        low_box = ttk.Frame(g5, style="TFrame")
+        low_box.grid(row=5, column=1, sticky="w", pady=(0, 8))
+        ttk.Button(low_box, text="清理低分壁纸",
+                   command=self._purge_low_scores).pack(side="left")
+        self.lbl_low = ttk.Label(low_box, text="", style="Hint.TLabel")
+        self.lbl_low.pack(side="left", padx=10)
+        ttk.Label(g5, text=f"把打过 {LOW_SCORE_MAX:g} 分及以下的壁纸移入回收站（可恢复），"
+                           "并从历史记录里移除。正在桌面上的那张会跳过。",
+                  style="Hint.TLabel", wraplength=700, justify="left").grid(
+            row=6, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 10))
 
         ttk.Label(g5, text="配置文件").grid(row=1, column=0, sticky="w", padx=10, pady=(0, 8))
         path_box = ttk.Frame(g5, style="TFrame")
@@ -605,14 +630,123 @@ class SettingsTab(ttk.Frame):
         **追加而不是覆盖**：`default_keyword` 支持逗号分隔的多个词，
         「随机换一张」每次从里面随机挑一个。连点几个就是"我想要这几类"。
         已经有这个词就跳过，免得点两下变成 `nature, nature`。
+
+        拆分走 `service.split_keywords`（中英文逗号、顿号、分号、换行都认），
+        别在这里手写 `.replace("，", ",").split(",")` —— 那样用户用顿号分隔的词
+        会被当成一个整词，追加之后变成两个词粘在一起。
         """
-        current = self.var_keyword.get().strip()
-        items = [x.strip() for x in current.replace("，", ",").split(",") if x.strip()]
-        if word in items:
+        items = split_keywords(self.var_keyword.get())
+        if word.lower() in {x.lower() for x in items}:
             self.app.set_status(f"「{word}」已经在列表里了")
             return
         items.append(word)
         self.var_keyword.set(", ".join(items))
+
+    def _optimize_keywords(self) -> None:
+        """按学到的偏好给关键词做一次体检：去低分、留高分、补新词（2026-12-10）。
+
+        只**填进输入框**，不落盘——用户要自己看过、点「保存设置」才生效。
+        直接改配置的后果是"我什么都没点，词全变了"，比不做还糟。
+        """
+        try:
+            from ..prefs import suggest_keywords
+            pool = split_keywords(self.var_keyword.get())
+            info = suggest_keywords(pool, self.cfg)
+        except Exception as exc:      # noqa: BLE001 - 这是建议，失败不影响别的
+            log.warning("生成关键词建议失败：%s", exc)
+            self.app.set_status(f"生成关键词建议失败：{exc}", "warn")
+            return
+
+        keep, drop, add = info["keep"], info["drop"], info["add"]
+        if not drop and not add:
+            # 两种原因都会走到这里：①列表已经是最优的；②评分太少，判断不了。
+            # 措辞要同时站得住——别一口咬定"数据不够"，那会让已经调好的用户
+            # 以为按钮坏了（自检时就撞到过这个）。
+            if not keep:
+                self.app.set_status("关键词是空的，先填几个再来优化", "muted")
+            else:
+                self.app.set_status(
+                    f"按现有评分看，这 {len(keep)} 个关键词都不需要调整", "muted")
+            return
+
+        self.var_keyword.set(", ".join(info["keywords"]))
+        parts = [f"保留 {len(keep)} 个"]
+        if drop:
+            parts.append(f"淘汰 {len(drop)} 个（{'、'.join(drop[:4])}"
+                         + ("…" if len(drop) > 4 else "") + "）")
+        if add:
+            parts.append(f"新增 {len(add)} 个（{'、'.join(add[:4])}"
+                         + ("…" if len(add) > 4 else "") + "）")
+        text = "关键词已更新：" + "，".join(parts) + "。**记得点「保存设置」**。"
+        log.info("关键词建议：保留 %s / 淘汰 %s / 新增 %s", keep, drop, add)
+        self.app.set_status(text, "ok")
+        self.lbl_saved.configure(text=text)
+
+    def _purge_low_scores(self) -> None:
+        """把打过低分的壁纸批量移入回收站（2026-12-10）。
+
+        三步：先数（**不删任何东西**）、再问、最后在后台删。
+        "先数"很关键：没有低分图时不该弹一个"要不要删 0 张"的框。
+        """
+        try:
+            from ..prefs import get_prefs
+            from ..service import low_rated_ids
+            ids = low_rated_ids(get_prefs(), LOW_SCORE_MAX)
+        except Exception as exc:      # noqa: BLE001
+            log.warning("统计低分壁纸失败：%s", exc)
+            self.app.set_status(f"统计低分壁纸失败：{exc}", "warn")
+            return
+
+        if not ids:
+            self.lbl_low.configure(text="没有低分壁纸")
+            self.app.set_status(f"没有打过 {LOW_SCORE_MAX:g} 分及以下的壁纸", "muted")
+            return
+
+        if not messagebox.askokcancel(
+            "清理低分壁纸",
+            f"有 {len(ids)} 张壁纸被打过 {LOW_SCORE_MAX:g} 分及以下。\n\n"
+            "它们会被移入回收站（还能捞回来），并从历史记录里移除。\n"
+            "正在桌面上的那张会跳过。\n\n要继续吗？",
+            parent=self,
+        ):
+            return
+
+        from ..service import purge_low_rated
+
+        self.lbl_low.configure(text="正在清理…")
+        self.ui.run_bg(
+            lambda: purge_low_rated(
+                self.cfg,
+                on_progress=lambda text: self.ui.post("stage", text)),
+            on_ok="purge_low_ok", on_error="purge_low_err",
+        )
+
+    def _on_purge_low_ok(self, stats: dict) -> None:
+        stats = stats or {}
+        deleted = int(stats.get("deleted") or 0)
+        missing = int(stats.get("missing") or 0)
+        skipped = int(stats.get("skipped_current") or 0)
+        failed = int(stats.get("failed") or 0)
+        parts = [f"已清理 {deleted} 张"]
+        if skipped:
+            parts.append(f"跳过 {skipped} 张（正在桌面上）")
+        if missing:
+            parts.append(f"{missing} 张文件已不在")
+        if failed:
+            parts.append(f"{failed} 张失败（详见日志）")
+        text = "低分壁纸" + "，".join(parts)
+        self.lbl_low.configure(text=text)
+        self.app.set_status(text, "ok" if not failed else "warn")
+        # 历史页整表重建：删掉的是中间若干行，增量删反而更麻烦
+        try:
+            self.app.refresh_history()
+        except Exception as exc:      # noqa: BLE001
+            log.warning("刷新历史记录失败：%s", exc)
+
+    def _on_purge_low_err(self, exc: Exception) -> None:
+        log.warning("清理低分壁纸失败：%s", exc)
+        self.lbl_low.configure(text="清理失败")
+        self.app.set_status(f"清理低分壁纸失败：{exc}", "warn")
 
     def _pick_dir(self) -> None:
         current = self.var_save_dir.get().strip()

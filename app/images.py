@@ -349,7 +349,10 @@ def fetch_thumbs(
         if not iid:
             continue
         path = thumb_cache_path(iid)
-        if path.is_file() and path.stat().st_size > 0:
+        # 走 `_cached_ok` 而不是内联 `is_file() and stat().st_size > 0`：
+        # 这个判据在两个地方各写一遍，只有一处接了 `OSError`（`is_file()` 通过之后
+        # 文件仍可能被并发的 `evict_cache` 清掉，那时 `stat()` 会抛）。
+        if _cached_ok(path):
             cached.append((iid, path))
             continue
         url = ((it.get("thumbs") or {}).get("large")

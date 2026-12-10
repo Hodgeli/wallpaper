@@ -15,7 +15,14 @@ APP_NAME = "WallpaperPicker"
 # 所以日志直接走标准库，logger 名字和 logsetup 的命名规则保持一致（能继承配置）。
 _log = logging.getLogger(f"{APP_NAME}.config")
 APP_DIR_NAME = "auto_wallpaper"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
+
+# 低分线（2026-12-10）。打到这个分数及以下的壁纸会被判为"不要了"：
+# 打分当场就回退桌面 + 把这张移入回收站，历史遗留的靠设置页「清理低分壁纸」批量清。
+# 放在 config 里而不是 service 里，是因为打分窗也要用它来写提示文案——
+# 那个模块不该为了一个数字去 import 整个 service（会连带 api / images / winwall）。
+# 定在 2 分是为了和打分窗「不喜欢」快捷档的默认分数（`pref_quick_scores="2,5,8"`）对齐。
+LOW_SCORE_MAX = 2.0
 
 
 def _win_appdata() -> Path | None:
@@ -128,7 +135,6 @@ CATEGORY_CHOICES = {
     "动漫": "010",
     "人物": "001",
 }
-CATEGORY_LABEL_TO_KEY = dict(CATEGORY_CHOICES)
 
 RATIO_CHOICES = {
     "16:9 + 16:10（默认）": "16x9,16x10",
@@ -137,7 +143,6 @@ RATIO_CHOICES = {
     "21:9 带鱼屏": "21x9",
     "不限比例": "",
 }
-RATIO_LABEL_TO_KEY = dict(RATIO_CHOICES)
 
 SORTING_CHOICES = {
     "收藏数": ("favorites", "desc"),
@@ -147,16 +152,31 @@ SORTING_CHOICES = {
     "随机": ("random", "desc"),
     "点赞榜": ("toplist", "desc"),
 }
-SORTING_LABEL_TO_KEY = dict(SORTING_CHOICES)
 
 RESOLUTION_CHOICES = ["自适应", "1920x1080", "2560x1440", "3840x2160", "2560x1600", "3440x1440", "自定义"]
 
-# 关键词留空时的内置回落分类（沿用原脚本的那份列表，已去掉人物名等过时项）
+# 关键词留空时的内置回落分类。
+#
+# 2026-12-10 按本机 92 条评分明细重排过一次（用 `prefs.suggest_keywords()` 算的，
+# 设置页的「按偏好优化」按钮走的是同一个函数）：
+#   · 淘汰了 16 个"搜出来的图普遍打低分"的词——`steampunk`（3.6 分 / 7 次）、
+#     `statue`（3.1 / 2）、`concept art`（3.5 / 2）、`digital art`（3.7 / 3）、
+#     `nature`（3.8 / 4，作为搜索词太泛）、`landscape mountain`（4.3 / 4）、
+#     `aurora`、`milky way`、`astronaut`、`dog portrait`、`sci-fi`、`space nebula`、
+#     `sculpture`、`instrument`、`cyberpunk city`、`ocean`；
+#   · 留下的 5 个是关键词层均分 ≥ 6 的：`cyberpunk anime`（7.5 / 7）、
+#     `one piece`（6.6 / 9）、`forest`（6.7 / 6）、`anime landscape`（6.0 / 6）、
+#     `studio ghibli`（5.9 / 4）；
+#   · 补进来的按"高分标签"挑：`anime girls`（风格 7.6 / 16）、`cyberpunk`（7.6 / 13）、
+#     `anime`（7.0 / 16）、`manga`、`monochrome`、`clouds`（6.4 / 17）、
+#     `mountains`（6.1 / 17）、`cityscape`、`landscape`、`sky`、`video game art`、
+#     `sword`、`city`。
+# ⚠️ 别把 tag 里那些"描述图片"的词加进来（`smiling` / `centered` / `watermarked`）：
+# 它们均分很高，但拿去搜索只会搜出废图——理由见 `prefs.SEARCHABLE_TAGS`。
 FALLBACK_KEYWORDS = [
-    "nature", "universe", "landscape", "fruit", "animals", "sword", "samurai",
-    "digital art", "anime", "artwork", "space", "planet", "spaceship", "futuristic",
-    "mountains", "machine", "robot", "cyberpunk", "metal", "cat", "helmet",
-    "abstract", "city", "ocean", "forest", "minimalism",
+    "cyberpunk anime", "anime landscape", "anime girls", "anime", "studio ghibli",
+    "one piece", "manga", "cyberpunk", "forest", "mountains", "clouds", "sky",
+    "landscape", "cityscape", "city", "monochrome", "video game art", "sword",
 ]
 
 # 首屏快捷标签

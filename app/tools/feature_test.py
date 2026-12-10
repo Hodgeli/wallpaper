@@ -743,13 +743,22 @@ def test_ui(tmp: Path) -> None:
           [ht.menu_cols.type(i) for i in range(ht.menu_cols.index("end") + 1)
            if ht.menu_cols.type(i) != "separator"],
           ["command"] * (len(COLUMNS) + 2))
-    check("每个列都有勾选变量", sorted(ht._col_vars), sorted(COLUMN_KEYS))
+    check("每个列在菜单里都有位置", sorted(ht._col_menu_index), sorted(COLUMN_KEYS))
     check("默认全部显示", list(ht.tree["displaycolumns"]), list(COLUMN_KEYS))
 
     # --- 隐藏
+    #
+    # ⚠️ **必须走 `menu_cols.invoke(index)`，等价于真人点菜单项。**
+    # 以前这里写的是
+    #     ht._col_vars[key].set(False)
+    #     ht._on_col_toggle(key)
+    # ——而菜单项是 `add_command`，`BooleanVar` **根本没和菜单绑定**（只有
+    # `add_checkbutton` 才会被 Tk 自动同步）。也就是说第一行是**测试自己替 UI
+    # 补的那一步**，真人点菜单时压根不会发生。于是"勾上的列怎么点都取消不掉"
+    # 这个 bug 被验成了绿的，一直没人发现（2026-09-28 用户报出来才查到）。
+    # **教训：断言要打在被测代码真正的入口上，别在测试里替它把前置动作做了。**
     for key in ("keyword", "favorites", "category"):
-        ht._col_vars[key].set(False)
-        ht._on_col_toggle(key)
+        ht.menu_cols.invoke(ht._col_menu_index[key])
     pump(0.3)
     check("隐藏后 displaycolumns 少了三列", list(ht.tree["displaycolumns"]),
           [k for k in COLUMN_KEYS if k not in ("keyword", "favorites", "category")])
@@ -767,6 +776,20 @@ def test_ui(tmp: Path) -> None:
     check("仍显示的列还是实勾",
           ht.menu_cols.entrycget(ht._col_menu_index["tags"], "label"),
           f"{COL_MENU_CHECK} 标签")
+
+    # --- 再点一次同一个菜单项：必须能**取消隐藏**（用户报的就是这条）
+    ht.menu_cols.invoke(ht._col_menu_index["keyword"])
+    pump(0.3)
+    check("再点一下能把隐藏的列放回来",
+          "keyword" in ht.tree["displaycolumns"], True)
+    check("放回来后菜单又变实勾",
+          ht.menu_cols.entrycget(ht._col_menu_index["keyword"], "label"),
+          f"{COL_MENU_CHECK} 关键词")
+    check("落盘同步去掉 keyword", cfg.history_view()["hidden"],
+          ["favorites", "category"])
+    # 还原成"隐藏三列"的状态，后面的坐标断言依赖它
+    ht.menu_cols.invoke(ht._col_menu_index["keyword"])
+    pump(0.2)
 
     # 这一条是这块最容易写错的地方，**两个坑叠在一起**：
     #   ① `identify_column` 返回的 `#0` 是缩略图树列，数据列从 `#1` 开始；
@@ -792,10 +815,11 @@ def test_ui(tmp: Path) -> None:
     ht._hidden_cols = {k for k in COLUMN_KEYS if k != "filename"}
     ht._apply_display_columns()
     pump(0.2)
-    ht._col_vars["filename"].set(False)
-    ht._on_col_toggle("filename")
+    ht.menu_cols.invoke(ht._col_menu_index["filename"])
     check("最后一列不让隐藏", ht._visible_keys(), ["filename"])
-    check("被拒后勾选状态弹回来", ht._col_vars["filename"].get(), True)
+    check("被拒后菜单里仍是实勾",
+          ht.menu_cols.entrycget(ht._col_menu_index["filename"], "label"),
+          f"{COL_MENU_CHECK} 文件")
 
     ht._show_all_columns()
     pump(0.3)
@@ -1289,9 +1313,9 @@ def test_ui(tmp: Path) -> None:
         pump(0.1)
 
         # ---- 复用本地已有文件：桌面换回去，但记录和界面标记都必须留着
-        # 回归：`_discard_applied` 一开始是无条件撤历史行和「已下载」角标的，
-        # 复用场景下记录其实**没**被删，于是界面和 store 就对不上了（刷新一下
-        # 那行又冒出来）。判据得是 `removed_record`，不是 `rolled_back`。
+        # 回归：撤图后的界面收尾（`app._after_discard`）一开始是无条件撤历史行和
+        # 「已下载」角标的，复用场景下记录其实**没**被删，于是界面和 store 就对不上了
+        # （刷新一下那行又冒出来）。判据得是 `removed_record`，不是 `rolled_back`。
         keep_file = lib / "图库里早就有的.jpg"
         keep_file.write_bytes(b"j" * 1024)
         app.store.upsert({"id": "re", "keyword": "nature", "subdir": "lib",

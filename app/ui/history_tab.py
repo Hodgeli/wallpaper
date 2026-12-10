@@ -290,7 +290,10 @@ class HistoryTab(ttk.Frame):
 
         self._in_select = False         # 选中事件的递归守卫
         self._cols_job: str | None = None
-        self._col_vars: dict[str, tk.BooleanVar] = {}
+        # 列显隐的**唯一**状态源。曾经还有一个 `_col_vars`（BooleanVar 字典）
+        # 想当"勾选状态"，但菜单项是 add_command 而不是 add_checkbutton，
+        # Tk 根本不会去同步它 —— 它变成了一个只写不读的影子，读它的那段代码
+        # 于是永远拿到 True（"勾上的列取消不掉"）。别再把它加回来。
         self.tip: Tooltip | None = None
 
         self._redownloading = False
@@ -474,10 +477,10 @@ class HistoryTab(ttk.Frame):
         # `None`，`None + 1` 直接 `TypeError`——而这里第一次循环时菜单必定是空的，
         # 所以那一行等于必崩（打包版就是"双击没反应"，编译和导入都查不出来）。
         for index, (key, text, *_rest) in enumerate(COLUMNS):
-            var = tk.BooleanVar(value=key not in self._hidden_cols)
-            self._col_vars[key] = var
             # 用 add_command + 文字勾，**不用 add_checkbutton**（理由见模块顶部
             # COL_MENU_CHECK 那段注释：Windows 上指示器区太窄，勾会压住中文列名）。
+            # 代价是**没有 BooleanVar 帮你记状态**——状态只有 `_hidden_cols`
+            # 一份，勾靠 `_sync_col_menu_labels()` 刷。
             self._col_menu_index[key] = index
             self.menu_cols.add_command(
                 label=self._col_menu_label(key, text),
@@ -504,10 +507,12 @@ class HistoryTab(ttk.Frame):
         return f"{mark} {label}"
 
     def _sync_col_menu_labels(self) -> None:
-        """把勾选状态刷到菜单文字上。
+        """把 `_hidden_cols` 的状态刷到菜单文字上。
 
-        `_col_vars` 仍然是唯一的状态源（`_on_col_toggle` / `_show_all_columns`
-        都改它），菜单文字只是它的一个显示。
+        `_hidden_cols` 是**唯一**的状态源（`_on_col_toggle` / `_show_all_columns`
+        都只改它），菜单里的勾只是它的一个显示——因为勾是文字、不是 Tk 的
+        checkbutton 指示器（见模块顶部 `COL_MENU_CHECK` 的注释）。
+        **任何"改了状态"的路径都必须调到这里**，否则菜单会一直显示旧的勾。
         """
         for key, index in self._col_menu_index.items():
             try:
@@ -534,8 +539,6 @@ class HistoryTab(ttk.Frame):
                 self.tree.configure(displaycolumns=visible)
             except tk.TclError:
                 return
-        for key, var in self._col_vars.items():
-            var.set(key in visible)
         self._sync_col_menu_labels()
         if persist:
             self._save_hidden()
@@ -546,14 +549,24 @@ class HistoryTab(ttk.Frame):
             hidden=[k for k in COLUMN_KEYS if k in self._hidden_cols])
 
     def _on_col_toggle(self, key: str) -> None:
-        want = bool(self._col_vars[key].get())
-        if want:
+        """点一下列名：当前显示的就隐藏，当前隐藏的就显示。
+
+        ⚠️ **判据只能是 `self._hidden_cols`，不能读 `_col_vars`**（2026-09-28 修）。
+        菜单项是 `add_command` + 文字勾，**`BooleanVar` 根本没和菜单绑定**——
+        只有 `add_checkbutton` 才会由 Tk 自动同步。而 `_col_vars` 只在
+        `_apply_display_columns` 里被写过，所以用户点菜单时它读出来永远是
+        "上一次的显示状态"（True）→ 只会走"显示"分支 →
+        **勾上的列怎么点都取消不掉**。而且不报错、不写日志，只能靠手点发现。
+
+        同理，这里**不能**指望"菜单的勾已经翻过来了"：勾是文字，得由
+        `_apply_display_columns` → `_sync_col_menu_labels()` 统一刷。
+        """
+        if key in self._hidden_cols:
             self._hidden_cols.discard(key)
         else:
             if len(self._visible_keys()) <= 1:
                 # 最后一列不让隐藏：表格只剩缩略图会让人以为数据没了，
                 # 而且"怎么恢复"这件事对着一片空白是想不起来的
-                self._col_vars[key].set(True)
                 self.app.set_status("至少保留一列，不能再隐藏了", "warn")
                 return
             self._hidden_cols.add(key)
