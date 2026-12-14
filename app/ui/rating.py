@@ -31,6 +31,14 @@ SCORE_MIN, SCORE_MAX = 0, 10
 QUICK_LABELS = ("不喜欢", "还行", "喜欢")
 DEFAULT_QUICK_SCORES: tuple[float, float, float] = (2.0, 5.0, 8.0)
 
+# 打分窗的内容宽度（像素）。**所有说明文字的 wraplength 都从它推**。
+# 以前三处各写死 380，而窗口实际宽度由最长的那行（按钮行）决定，约 460——
+# 结果是长句在左边提前折行、右边空一大块，看着像没排版。现在用一条 1px 高的
+# 占位条把宽度钉住，折行位置就和版面一致了。
+DIALOG_WIDTH = 460
+OUTER_PAD_X = 18
+WRAP = DIALOG_WIDTH - OUTER_PAD_X * 2
+
 
 def parse_quick_scores(raw: Any) -> tuple[float, float, float]:
     """把 `pref_quick_scores`（形如 `"2,5,8"`）解析成三档分数。
@@ -93,14 +101,21 @@ class RatingDialog(tk.Toplevel):
 
         self._build()
         self._center()
+        # 初次布局 + 之后每次展开「微调」，窗口都可能变高。`_center` 是按**初始**
+        # 高度算的位置，变高后底部（也就是按钮行）会被屏幕边缘或任务栏吃掉——
+        # 所以每次几何稳定后都夹一次工作区。
+        self.after_idle(self._clamp_to_workarea)
         self._tick()
 
     # ------------------------------------------------------------ 构建
     def _build(self) -> None:
         pal = palette(self.cfg.get("theme"))
         self._pal = pal
-        outer = ttk.Frame(self, padding=(16, 14, 16, 12))
+        outer = ttk.Frame(self, padding=(OUTER_PAD_X, 16, OUTER_PAD_X, 14))
         outer.pack(fill="both", expand=True)
+        # 一条 1px 高的空条，把内容宽度钉在 `DIALOG_WIDTH`。没有它，窗口宽度由
+        # 最长的那一行（按钮行）决定，而 hint 的 wraplength 是常量——两边对不上。
+        ttk.Frame(outer, width=WRAP, height=1).pack(anchor="w")
 
         # ---- 标题区：显示文件名，让你知道在给哪张打分
         head = ttk.Frame(outer)
@@ -111,49 +126,70 @@ class RatingDialog(tk.Toplevel):
         self.lbl_countdown = ttk.Label(head, text="", style="Muted.TLabel")
         self.lbl_countdown.pack(side="left", padx=(10, 0))
 
-        name = str(self.record.get("filename") or self.record.get("id") or "")
-        if name:
-            ttk.Label(head, text=name, style="Muted.TLabel").pack(
-                side="right", anchor="e")
-
-        meta = " · ".join(str(x) for x in [
+        # 文件名 / 分辨率 / 关键词合成一行放在标题下面。以前文件名右对齐在标题那行，
+        # 名字一长就把标题和倒计时挤变形；单独一行还能安全折行（wraplength=WRAP）。
+        meta_bits = [str(x) for x in (
+            self.record.get("filename") or self.record.get("id") or "",
             self.record.get("resolution") or "",
             self.record.get("keyword") or "",
-        ] if x)
-        if meta:
-            ttk.Label(outer, text=meta, style="Muted.TLabel").pack(
-                anchor="w", pady=(4, 10))
+        ) if x]
+        if meta_bits:
+            ttk.Label(outer, text=" · ".join(meta_bits), style="Muted.TLabel",
+                      wraplength=WRAP, justify="left").pack(
+                anchor="w", fill="x", pady=(6, 0))
 
-        # 「反差探索」推的图要**说清为什么给你看这张**（见 fixed-defects.md 的 N10）。
-        # 不说的话用户只会觉得"它开始乱推了"；说了才愿意认真打这一分，
-        # 而这一分正是探索通道唯一的学习来源。
+        # ---- 说明区：为什么给你看这张图
+        #
+        # 三种"非普通下载"的情况各写一句，但**合成一个浅色面板**，而不是三行
+        # 一模一样的小字堆在一起——堆着的时候用户会整段跳过，而这几句话恰恰是
+        # "这一分该不该认真打"的依据。每条都拆成"结论 + 补充"两行，比一整句
+        # 折成两三行好读。
+        notes: list[tuple[str, bool]] = []
+
+        # 「反差探索」推的图要说清为什么给你看这张（见 fixed-defects.md 的 N10）。
         if self.record.get("_explore"):
             pair = [str(x) for x in (self.record.get("_explore_pair") or ()) if x]
             who = " × ".join(pair) if pair else "跨界组合"
-            ttk.Label(
-                outer,
-                text=f"★ 反差探索：{who}　你喜欢的主题 × 你较少尝试的风格，试试看",
-                style="Hint.TLabel", wraplength=380, justify="left",
-            ).pack(anchor="w", pady=(0, 8))
+            notes.append((
+                f"★ 反差探索　{who}\n"
+                "你喜欢的主题 × 你较少尝试的风格，试试看。", False))
+
+        # 复用本地图库时要说清"为什么没有新图"，并提醒这一分会**覆盖**旧分
+        # （2026-12-14）。不说的话用户会以为下载失败；不知道会覆盖，改分时会犹豫。
+        if self.record.get("_library_reuse"):
+            try:
+                shown = f"{float(self.record.get('_library_score')):g}"
+            except (TypeError, ValueError):
+                shown = "?"
+            notes.append((
+                f"♻ 来自本地图库　你给它打过 {shown} 分\n"
+                "这次没有下载新图，下面的打分将覆盖它之前的分数。", False))
 
         # 上游挂了、从本地图库换了一张时，**必须说明原因**（2026-12-10 加）。
         # 不说的话用户会以为"随机换一张"坏了：明明点了换新的，出来的却是以前见过的图，
         # 于是这一分打的是情绪，不是这张图——那还不如不问。
         reason = str(self.record.get("_fallback_reason") or "")
         if reason:
-            ttk.Label(
-                outer,
-                text=f"⚠ 这次没能下载新壁纸（{reason}），桌面换成了本地图库里的这张。"
-                     "这一分同样计入偏好学习。",
-                foreground=pal["warn"], wraplength=380, justify="left",
-            ).pack(anchor="w", pady=(0, 8))
+            notes.append((
+                f"⚠ 没能下载新壁纸（{reason}）\n"
+                "桌面换成了本地图库里的这张，这一分同样计入偏好学习。", True))
+
+        if notes:
+            panel = ttk.Frame(outer, style="Panel.TFrame", padding=(12, 9))
+            panel.pack(fill="x", pady=(10, 0))
+            for i, (text, warn) in enumerate(notes):
+                lbl = ttk.Label(panel, text=text, style="PanelMuted.TLabel",
+                                wraplength=WRAP - 24, justify="left")
+                if warn:
+                    lbl.configure(foreground=pal["warn"])
+                lbl.pack(anchor="w", fill="x", pady=(0 if i == 0 else 7, 0))
 
         # ---- 三档快选：**点一下就完事**（2026-09-24 加，见 fixed-defects.md N6）
         #
         # 这是全程序最高频的交互，而"用鼠标精确拖 Tk 滑块"在 Windows 上手感很差。
         # 分数可以在设置页改（`pref_quick_scores`），标签不变。
         quick = ttk.Frame(outer)
-        quick.pack(fill="x", pady=(0, 10))
+        quick.pack(fill="x", pady=(14, 8))
         # `strict=True`：两个序列都必须是 3 个。长度对不上说明解析出了问题，
         # 这时候宁可当场报出来，也不要静默少画一个按钮。
         for i, (label, score) in enumerate(
@@ -161,8 +197,8 @@ class RatingDialog(tk.Toplevel):
             ttk.Button(
                 quick, text=f"{label}　{score:g}",
                 command=lambda s=score: self._on_quick(s),
-            ).pack(side="left", expand=True, fill="x",
-                    padx=(0 if i == 0 else 6, 0))
+            ).pack(side="left", expand=True, fill="x", ipady=5,
+                    padx=(0 if i == 0 else 8, 0))
 
         # 打低分的后果要**先说清楚**（2026-12-10 加）。它会回退桌面 + 删文件，
         # 属于破坏性动作；不说一声就"点一下东西没了"，比多做一步确认更糟。
@@ -170,9 +206,11 @@ class RatingDialog(tk.Toplevel):
         if self._can_use_previous:
             ttk.Label(
                 outer,
-                text=f"给 {LOW_SCORE_MAX:g} 分及以下会自动换回上一张，并把这张移入回收站。",
-                style="Hint.TLabel", wraplength=380, justify="left",
-            ).pack(anchor="w", pady=(0, 8))
+                text=f"⚠ 打 {LOW_SCORE_MAX:g} 分及以下会自动换回上一张，"
+                     "并把这张移入回收站。",
+                style="Hint.TLabel", foreground=pal["warn"],
+                wraplength=WRAP, justify="left",
+            ).pack(anchor="w", fill="x", pady=(0, 8))
 
         # ---- 微调（默认收起）：总分 + 风格 / 主题
         #
@@ -180,9 +218,9 @@ class RatingDialog(tk.Toplevel):
         # 键盘 `1`–`9` / `0` 会自动把它展开，让改的值看得见。
         self.var_adv = tk.BooleanVar(value=False)
         self.chk_adv = ttk.Checkbutton(
-            outer, text="微调（可选，不动就跟随总分）", variable=self.var_adv,
+            outer, text="微调（可选，不动滑块就跟随总分）", variable=self.var_adv,
             command=self._toggle_adv)
-        self.chk_adv.pack(anchor="w")
+        self.chk_adv.pack(anchor="w", pady=(2, 0))
 
         self.adv = ttk.Frame(outer)
 
@@ -199,8 +237,8 @@ class RatingDialog(tk.Toplevel):
                                    style="Title.TLabel")
         self.lbl_total.pack(side="left")
 
-        ttk.Label(self.adv, text="细化（不动就跟随总分）",
-                  style="Muted.TLabel").pack(anchor="w", pady=(0, 6))
+        ttk.Label(self.adv, text="分别调整（不拖动 = 跟随总分）",
+                  style="Hint.TLabel").pack(anchor="w", pady=(4, 6))
 
         self.var_style, self.scl_style, self.lbl_style = self._slider_row(
             self.adv, "风格", "画法、笔触、视觉手法（如 minimalism / watercolor）")
@@ -240,9 +278,12 @@ class RatingDialog(tk.Toplevel):
             # 就置灰。置灰而不是藏起来：让用户知道有这么一个功能，
             # 只是现在用不上。
             self.btn_prev.configure(state="disabled")
-        ttk.Button(btns, text="跳过", command=self._on_skip).pack(side="right")
+        # 主按钮放**最右**（Windows 上"确认在右、取消在左"的肌肉记忆），
+        # 跳过在它左边。`pack(side="right")` 是先放的靠右，所以顺序要反着写。
         ttk.Button(btns, text="保存", style="Accent.TButton",
-                   command=self._on_save).pack(side="right", padx=(0, 8))
+                   command=self._on_save).pack(side="right")
+        ttk.Button(btns, text="跳过", command=self._on_skip).pack(
+            side="right", padx=(0, 8))
 
         self._bind_keys()
 
@@ -306,21 +347,59 @@ class RatingDialog(tk.Toplevel):
         anchor = self.fit_box if self.fit_box is not None else self._btns
         try:
             if self.var_adv.get():
-                self.adv.pack(fill="x", before=anchor)
+                self.adv.pack(fill="x", before=anchor, pady=(8, 0))
             else:
                 self.adv.pack_forget()
+            # 展开 / 收起都会改变高度。`after_idle` 让 Tk 先算完新尺寸，
+            # 再决定要不要把窗口往上挪——不挪的话按钮会掉到屏幕外。
+            self.after_idle(self._clamp_to_workarea)
+        except tk.TclError:
+            pass
+
+    def _clamp_to_workarea(self) -> None:
+        """把窗口拉回光标所在屏的工作区里。
+
+        打分窗默认贴在右下角；展开「微调」后高度涨两百多像素，如果不动位置，
+        底部按钮就会掉到屏幕外或任务栏后面——用户只会觉得"展开后按钮不见了"。
+        取不到工作区（非 Windows / API 失败）就什么都不做，保持原位置。
+        """
+        try:
+            area = None
+            try:
+                from ..winwall import cursor_monitor_workarea
+                area = cursor_monitor_workarea()
+            except Exception:      # noqa: BLE001 - 非 Windows / API 缺失
+                area = None
+            if area is None:
+                return
+            self.update_idletasks()
+            left, top, width, height = area
+            w, h = self.winfo_width(), self.winfo_height()
+            x, y = self.winfo_x(), self.winfo_y()
+            # 只在越界时挪，且优先保证"整窗可见"（贴边也不要露出去）
+            nx = min(max(x, left), max(left, left + width - w))
+            ny = min(max(y, top), max(top, top + height - h))
+            if (nx, ny) != (x, y):
+                self.geometry(f"+{nx}+{ny}")
         except tk.TclError:
             pass
 
     def _slider_row(self, parent: ttk.Frame, label: str, hint: str):
+        """一行滑块：`标签 [滑块] 数值`，说明文字对齐在滑块下面。
+
+        以前说明是用「全角空格缩进」+ 单独一行实现的，字号一变就错位；
+        改成 grid 之后说明跟着滑块那一列走，窗口宽度变了也不会歪。
+        """
         row = ttk.Frame(parent)
-        row.pack(fill="x", pady=(0, 6))
-        ttk.Label(row, text=label, width=6).pack(side="left")
+        row.pack(fill="x", pady=(0, 8))
+        row.columnconfigure(1, weight=1)
+        ttk.Label(row, text=label, width=6).grid(row=0, column=0, sticky="w")
         var = tk.StringVar(value="")          # 空串 = 未设置 = 继承总分
         scale = ttk.Scale(row, from_=SCORE_MIN, to=SCORE_MAX,
                           orient="horizontal", variable=var)
-        scale.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        scale.grid(row=0, column=1, sticky="ew", padx=(0, 10))
         lbl = ttk.Label(row, text="跟随", width=5, style="Muted.TLabel")
+        lbl.grid(row=0, column=2, sticky="e")
 
         def _moved(*_a: Any) -> None:
             try:
@@ -334,9 +413,9 @@ class RatingDialog(tk.Toplevel):
         # 用第一次产生有效数值来判定——初始值设为不存在的状态，
         # 只有真正拖动才会写入。
         var.set("")
-        lbl.pack(side="left")
-        hint_lbl = ttk.Label(parent, text=f"　　{hint}", style="Muted.TLabel")
-        hint_lbl.pack(anchor="w", pady=(0, 6))
+        ttk.Label(row, text=hint, style="Hint.TLabel",
+                  wraplength=WRAP - 80, justify="left").grid(
+            row=1, column=1, columnspan=2, sticky="w", pady=(3, 0))
         return var, scale, lbl
 
     def _on_total_move(self, _value: Any) -> None:

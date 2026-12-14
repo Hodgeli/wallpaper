@@ -940,7 +940,12 @@ class SearchTab(ttk.Frame):
         if self._selected and str(self._selected.get("id")) == str(record.get("id")):
             self.preview.mark_downloaded(str(record.get("id") or ""),
                                          str(record.get("filename") or ""))
-        self.app.set_status(f"完成：{record.get('filename')}", "ok")
+        if record.get("_library_reuse"):
+            # 复用图库时"完成：xxx"会让人以为刚下载了；说清楚它是旧图。
+            self.app.set_status(
+                f"这次没下载新图：复用了图库里的 {record.get('filename')}", "ok")
+        else:
+            self.app.set_status(f"完成：{record.get('filename')}", "ok")
         self.app.add_history_record(record)
 
     def _on_apply_err(self, exc: Exception) -> None:

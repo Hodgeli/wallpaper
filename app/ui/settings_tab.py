@@ -62,6 +62,8 @@ class SettingsTab(ttk.Frame):
         # 低分壁纸清理（2026-12-10）：删文件在后台跑，别让界面卡住
         self.ui.on("purge_low_ok", self._on_purge_low_ok)
         self.ui.on("purge_low_err", self._on_purge_low_err)
+        # 等界面起来再数一次"当前阈值下有多少张"，别在构造里同步读盘
+        self.after(400, self._refresh_low_count)
 
     def cancel_pending_timers(self) -> None:
         """关窗时取消还没触发的定时器。
@@ -320,19 +322,32 @@ class SettingsTab(ttk.Frame):
                   style="Hint.TLabel", wraplength=700, justify="left").grid(
             row=4, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 10))
 
-        # ---- 清理低分壁纸（2026-12-10）
-        # 打分窗里打 ≤2 分的那张会当场被丢掉，但**历史**攒下来的低分图还在盘上，
-        # 所以这里给一把扫帚。不做成自动执行：删文件这种事，得用户自己点。
+        # ---- 删除低分壁纸（2026-12-10；2026-12-14 改成自定阈值 + 永久删除）
+        # 打分窗里打低分的那张会当场被丢掉（走回收站），但**历史**攒下来的低分图
+        # 还在盘上，所以这里给一把扫帚。阈值让用户自己填——清旧账时想一次清到
+        # 4 分是常见需求，写死 2 分只会逼着人反复点。
+        # **不做成自动执行**：删文件这种事得用户自己点，而且这条路不进回收站。
         ttk.Label(g5, text="低分壁纸").grid(row=5, column=0, sticky="w", padx=10,
                                             pady=(0, 8))
         low_box = ttk.Frame(g5, style="TFrame")
         low_box.grid(row=5, column=1, sticky="w", pady=(0, 8))
-        ttk.Button(low_box, text="清理低分壁纸",
-                   command=self._purge_low_scores).pack(side="left")
+        ttk.Label(low_box, text="评分 ≤").pack(side="left")
+        self.var_low_score = tk.DoubleVar(value=LOW_SCORE_MAX)
+        spin = ttk.Spinbox(low_box, from_=0, to=10, increment=0.5, width=5,
+                           textvariable=self.var_low_score,
+                           command=self._refresh_low_count)
+        spin.pack(side="left", padx=4)
+        # 键盘输入不会触发 Spinbox 的 command，补一个按键回调。
+        # 计数只是遍历内存里的评分明细（最多几百条），察觉不到开销。
+        spin.bind("<KeyRelease>", lambda _e: self._refresh_low_count())
+        ttk.Label(low_box, text="分").pack(side="left")
+        ttk.Button(low_box, text="永久删除这些壁纸",
+                   command=self._purge_low_scores).pack(side="left", padx=(10, 0))
         self.lbl_low = ttk.Label(low_box, text="", style="Hint.TLabel")
         self.lbl_low.pack(side="left", padx=10)
-        ttk.Label(g5, text=f"把打过 {LOW_SCORE_MAX:g} 分及以下的壁纸移入回收站（可恢复），"
-                           "并从历史记录里移除。正在桌面上的那张会跳过。",
+        ttk.Label(g5, text="把评分 ≤ 上面这个分数的壁纸从磁盘上永久删除"
+                           "（不进回收站，无法恢复），并从历史记录里移除。"
+                           "打分记录会保留，正在桌面上的那张会跳过。",
                   style="Hint.TLabel", wraplength=700, justify="left").grid(
             row=6, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 10))
 
@@ -682,41 +697,73 @@ class SettingsTab(ttk.Frame):
         self.app.set_status(text, "ok")
         self.lbl_saved.configure(text=text)
 
-    def _purge_low_scores(self) -> None:
-        """把打过低分的壁纸批量移入回收站（2026-12-10）。
+    def _low_threshold(self) -> float:
+        """输入框里的分数。脏值（空、字母、超范围）一律退回 `LOW_SCORE_MAX`。
 
-        三步：先数（**不删任何东西**）、再问、最后在后台删。
-        "先数"很关键：没有低分图时不该弹一个"要不要删 0 张"的框。
+        夹到 0–10 是因为打分窗的分值域就是 0–10；填 99 等于"全删"，
+        那种手滑不该被安静地执行。
         """
+        try:
+            value = float(self.var_low_score.get())
+        except (tk.TclError, TypeError, ValueError):
+            return float(LOW_SCORE_MAX)
+        return min(10.0, max(0.0, value))
+
+    def _refresh_low_count(self) -> None:
+        """在按钮旁边显示"当前阈值下有多少张"。只是个提示，失败就留空。"""
         try:
             from ..prefs import get_prefs
             from ..service import low_rated_ids
-            ids = low_rated_ids(get_prefs(), LOW_SCORE_MAX)
+            n = len(low_rated_ids(get_prefs(), self._low_threshold()))
+            self.lbl_low.configure(text=f"共 {n} 张" if n else "没有符合条件的壁纸")
+        except Exception as exc:      # noqa: BLE001 - 提示数字，出错不该打扰用户
+            log.debug("统计低分壁纸失败：%s", exc)
+            try:
+                self.lbl_low.configure(text="")
+            except tk.TclError:
+                pass
+
+    def _purge_low_scores(self) -> None:
+        """把评分 ≤ 输入框阈值的壁纸**永久删除**（2026-12-14）。
+
+        三步：先数（**不删任何东西**）、再问、最后在后台删。
+        "先数"很关键：没有符合条件的图时不该弹一个"要不要删 0 张"的框。
+
+        删除是 `unlink()`，不进回收站——所以确认框必须把"无法恢复"说清楚，
+        并说明打分记录会保留（用户要的是清文件，不是清历史）。
+        """
+        threshold = self._low_threshold()
+        try:
+            from ..prefs import get_prefs
+            from ..service import low_rated_ids
+            ids = low_rated_ids(get_prefs(), threshold)
         except Exception as exc:      # noqa: BLE001
             log.warning("统计低分壁纸失败：%s", exc)
             self.app.set_status(f"统计低分壁纸失败：{exc}", "warn")
             return
 
         if not ids:
-            self.lbl_low.configure(text="没有低分壁纸")
-            self.app.set_status(f"没有打过 {LOW_SCORE_MAX:g} 分及以下的壁纸", "muted")
+            self.lbl_low.configure(text="没有符合条件的壁纸")
+            self.app.set_status(f"没有打过 {threshold:g} 分及以下的壁纸", "muted")
             return
 
         if not messagebox.askokcancel(
-            "清理低分壁纸",
-            f"有 {len(ids)} 张壁纸被打过 {LOW_SCORE_MAX:g} 分及以下。\n\n"
-            "它们会被移入回收站（还能捞回来），并从历史记录里移除。\n"
-            "正在桌面上的那张会跳过。\n\n要继续吗？",
-            parent=self,
+            "永久删除低分壁纸",
+            f"评分记录里有 {len(ids)} 张壁纸被打过 {threshold:g} 分及以下。\n\n"
+            "它们会被从磁盘上永久删除，不进回收站，无法恢复；\n"
+            "同时从历史记录里移除。打分记录会保留。\n"
+            "正在桌面上的那张、以及文件已经不在的会跳过。\n\n"
+            "确定要继续吗？",
+            parent=self, icon="warning",
         ):
             return
 
         from ..service import purge_low_rated
 
-        self.lbl_low.configure(text="正在清理…")
+        self.lbl_low.configure(text="正在删除…")
         self.ui.run_bg(
             lambda: purge_low_rated(
-                self.cfg,
+                self.cfg, threshold=threshold, permanent=True,
                 on_progress=lambda text: self.ui.post("stage", text)),
             on_ok="purge_low_ok", on_error="purge_low_err",
         )
@@ -727,7 +774,8 @@ class SettingsTab(ttk.Frame):
         missing = int(stats.get("missing") or 0)
         skipped = int(stats.get("skipped_current") or 0)
         failed = int(stats.get("failed") or 0)
-        parts = [f"已清理 {deleted} 张"]
+        verb = "已永久删除" if stats.get("permanent") else "已清理"
+        parts = [f"{verb} {deleted} 张"]
         if skipped:
             parts.append(f"跳过 {skipped} 张（正在桌面上）")
         if missing:
@@ -735,8 +783,9 @@ class SettingsTab(ttk.Frame):
         if failed:
             parts.append(f"{failed} 张失败（详见日志）")
         text = "低分壁纸" + "，".join(parts)
-        self.lbl_low.configure(text=text)
+        # 收据放状态栏，按钮旁边那行留给"当前阈值下还剩多少张"
         self.app.set_status(text, "ok" if not failed else "warn")
+        self._refresh_low_count()
         # 历史页整表重建：删掉的是中间若干行，增量删反而更麻烦
         try:
             self.app.refresh_history()
@@ -745,8 +794,8 @@ class SettingsTab(ttk.Frame):
 
     def _on_purge_low_err(self, exc: Exception) -> None:
         log.warning("清理低分壁纸失败：%s", exc)
-        self.lbl_low.configure(text="清理失败")
-        self.app.set_status(f"清理低分壁纸失败：{exc}", "warn")
+        self.lbl_low.configure(text="删除失败")
+        self.app.set_status(f"删除低分壁纸失败：{exc}", "warn")
 
     def _pick_dir(self) -> None:
         current = self.var_save_dir.get().strip()

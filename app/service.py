@@ -552,6 +552,89 @@ def local_library_pick(store: DownloadStore,
     return random.choice(fresh or alive)
 
 
+def latest_ratings(prefs: Any) -> dict[str, float]:
+    """image_id → **最近一次**评分的总分（跳过的不算）。
+
+    一张图可能被打过多次分；复用图库时只认最后那一次——用户改过的分数才是他
+    现在的看法。读不到明细就回空字典（这个函数只服务"要不要复用"）。
+    """
+    out: dict[str, float] = {}
+    for row in getattr(prefs, "ratings", None) or ():
+        if not isinstance(row, dict) or row.get("skipped"):
+            continue
+        try:
+            total = float(row.get("total"))
+        except (TypeError, ValueError):
+            continue
+        iid = str(row.get("image_id") or "").strip()
+        if iid:
+            out[iid] = total      # 后出现的覆盖先出现的 = 最新一次
+    return out
+
+
+def _library_reuse_pick(cfg: Config, store: DownloadStore, prefs: Any, *,
+                        on_stage: ProgressCb | None = None
+                        ) -> dict[str, Any] | None:
+    """掷骰子决定"这次要不要复用本地图库里的高分图"。要就设成桌面并返回记录。
+
+    这是「随机换一张」的一条**旁路**（2026-12-14）：不动网络、不发请求，直接从
+    `downloaded.json` 里挑一张"你打过 `pref_reuse_min_score` 分及以上"的图。
+    挑不到（没评过高分 / 文件都没了 / 只剩当前这张）就返回 None，调用方照常去
+    下载新图——**绝不能因为这条通道失败就换不了壁纸**。
+
+    复用同样会弹打分窗（返回的 `applied` 是 True），而且再次打分**覆盖**这张图
+    之前的分数（见 `prefs.apply_rating`）。
+    """
+    try:
+        from .prefs import PrefParams
+        p = PrefParams(cfg)
+        if not p.enabled or p.reuse_p <= 0:
+            return None
+        if random.random() >= p.reuse_p:
+            return None
+        scores = latest_ratings(prefs)
+        if not scores:
+            return None
+        try:
+            current = get_current_wallpaper()
+        except Exception:             # noqa: BLE001 - 读不到就当没有当前壁纸
+            current = ""
+        candidates: list[tuple[dict[str, Any], float]] = []
+        for rec in store.all():
+            iid = str(rec.get("id") or "").strip()
+            score = scores.get(iid)
+            if score is None or score < p.reuse_min_score:
+                continue
+            path = Path(str(rec.get("path") or ""))
+            if not path.is_file():
+                continue
+            if current and same_path(path, current):
+                continue
+            candidates.append((rec, score))
+        if not candidates:
+            log.info("复用图库：没有评分 ≥ %g 且文件还在的图，改为下载新图",
+                     p.reuse_min_score)
+            return None
+        rec, score = random.choice(candidates)
+        path = Path(str(rec.get("path") or ""))
+        if on_stage:
+            on_stage(f"这次不下载新图：从本地图库挑了一张你打过 {score:g} 分的")
+        apply_wallpaper(path, cfg)
+        store.upsert(rec)
+        out = store.get(str(rec.get("id") or "")) or dict(rec)
+        out["applied"] = True
+        out["fresh_download"] = False
+        # 这两个键只活在返回值里（和 `_explore` / `_fallback_reason` 同一个套路）：
+        # 落盘就成了"这张图永远是从图库复用的"，下次读出来是错的。
+        out["_library_reuse"] = True
+        out["_library_score"] = score
+        log.info("复用本地图库：%s（评分 %g）", path, score)
+        return out
+    except Exception as exc:          # noqa: BLE001 - 旁路失败不能影响换壁纸
+        log.warning("复用本地图库失败，改为下载新图：%s", exc)
+        return None
+
+
 def _apply_local_fallback(cfg: Config, store: DownloadStore,
                           on_stage: ProgressCb | None = None,
                           *, exclude: set[str] | None = None,
@@ -647,6 +730,10 @@ def random_wallpaper(cfg: Config | None = None, *,
 
     allow_local_fallback 传 None 表示跟随配置项 `offline_fallback`（默认关闭）。
     打开后，上游整体不可用时会退回本地已下载的图，而不是直接失败。
+
+    另有一条**复用图库**的旁路（2026-12-14，配置项 `pref_reuse_p` /
+    `pref_reuse_min_score`）：按概率不下载新图，直接从本地挑一张你打过高分的。
+    只在没指定关键词、且 `apply=True` 时生效；挑不到就照常下载，不会失败。
     """
     cfg = cfg or get_config()
     client = client or WallhavenClient(cfg)
@@ -657,6 +744,17 @@ def random_wallpaper(cfg: Config | None = None, *,
 
     f = dict(filters or {})
     override = keyword_override or (str(f.get("keyword") or "").strip() or None)
+
+    # ---- 复用本地图库（2026-12-14）
+    #
+    # 概率命中的话**直接设桌面并返回**，连搜索都不发——这是唯一一条"不下载新图"
+    # 的随机路径。只在用户没指定关键词时走：指定了主题却给一张别的图，等于没按
+    # 他说的做。挑不到高分图时自动退回下面的正常流程，用户不会看到失败。
+    if apply and not override and not str(f.get("keyword") or "").strip():
+        reused = _library_reuse_pick(cfg, store, prefs, on_stage=on_stage)
+        if reused is not None:
+            return reused
+
     keyword, source, pool_size = pick_keyword(cfg, prefs, override)
     if on_stage:
         if f:
@@ -960,7 +1058,11 @@ def handle_rating_result(record: dict[str, Any], result: dict[str, Any],
         if result.get("use_previous"):
             out["discarded"] = True
             out["reason"] = "reverted"
-            out["outcome"] = discard_wallpaper(record, cfg, prefs=prefs)
+            # 复用本地图库的那张不是"这次新下的"，但用户明确说不要了，所以同样
+            # 删文件（`force_delete`）。评分记录留着——那是"打分数据"，不随文件走。
+            out["outcome"] = discard_wallpaper(
+                record, cfg, prefs=prefs,
+                force_delete=bool(record.get("_library_reuse")))
             # 撤图这条路上 `discard_wallpaper` 会自己记 `rejected`——但它只在
             # **回退成功之后**才记（回退失败就到此为止），所以这里按结果如实写。
             out["recorded"] = bool((out["outcome"] or {}).get("rolled_back"))
@@ -1012,13 +1114,18 @@ def low_rated_ids(prefs: Any, threshold: float = LOW_SCORE_MAX) -> list[str]:
 
 
 def purge_low_rated(cfg: Config, *, threshold: float = LOW_SCORE_MAX,
+                    permanent: bool = False,
                     store: DownloadStore | None = None, prefs: Any = None,
                     on_progress: ProgressCb | None = None) -> dict[str, Any]:
-    """把**已经打过低分**的本地壁纸批量移入回收站，并撤掉下载记录。
+    """把**评分 ≤ `threshold`** 的本地壁纸批量删掉，并撤掉下载记录。
 
-    用户提的"删除本地的低分壁纸，即 2 分及以下的壁纸"（2026-12-10）。
-    打分窗里当场打低分的那张会立刻被丢掉，但历史上攒下来的低分图还在盘上，
-    这个函数就是那把扫帚。
+    用户提的"删除本地的低分壁纸"（2026-12-10），2026-12-14 改成可以自定阈值、
+    并且支持**永久删除**：设置页填一个分数，把 ≤ 它的图从盘上抹掉，不进回收站。
+
+    删的是**两样东西**：磁盘上的图片文件、`downloaded.json` 里的那条下载记录。
+    **`ratings.json` 里的评分明细一条都不动**——那些分数已经进了偏好统计，
+    删掉等于让"这张图我不喜欢"这件事从历史里消失，下次还会给你推类似的图。
+    文件没了、记录没了，但"它被打了 2 分"这个事实要留着。
 
     四条护栏，缺一条都可能删错东西：
 
@@ -1026,10 +1133,12 @@ def purge_low_rated(cfg: Config, *, threshold: float = LOW_SCORE_MAX,
     * **桌面正在用的那张跳过**（`skipped_current`）。删了它，桌面会指向一个不存在的
       文件，而且没有任何提示。
     * **必须在保存目录里**（`_inside_save_dir`）。记录里的 `path` 是会被改坏的数据。
-    * **移入回收站，不是永久删除**。误删了还能自己捞回来。
+    * **默认走回收站**（`permanent=False`），误删了还能自己捞回来。只有调用方
+      明确要 `permanent=True`（设置页那个按钮，带二次确认）才真的 `unlink()`。
+      两种模式都只动"文件 + 下载记录"，都不碰评分明细。
 
     不抛异常；结果全在返回字典里：
-        total / deleted / missing / skipped_current / failed / errors
+        total / deleted / missing / skipped_current / failed / errors / permanent
     """
     db = get_store() if store is None else store
     if prefs is None:
@@ -1041,7 +1150,8 @@ def purge_low_rated(cfg: Config, *, threshold: float = LOW_SCORE_MAX,
             prefs = None
 
     stats: dict[str, Any] = {"total": 0, "deleted": 0, "missing": 0,
-                             "skipped_current": 0, "failed": 0, "errors": []}
+                             "skipped_current": 0, "failed": 0, "errors": [],
+                             "permanent": bool(permanent)}
     ids = low_rated_ids(prefs, threshold)
     stats["total"] = len(ids)
     if not ids:
@@ -1079,9 +1189,18 @@ def purge_low_rated(cfg: Config, *, threshold: float = LOW_SCORE_MAX,
             continue
         if on_progress:
             on_progress(f"清理低分壁纸 {idx}/{len(ids)}：{path.name}")
-        if not move_to_recycle_bin(path):
+        # 永久删除走 `unlink()`：没有回收站兜底，所以上面的三道护栏
+        # （只认评分明细 / 跳过桌面那张 / 必须在保存目录里）一条都不能省。
+        try:
+            if permanent:
+                path.unlink()
+            elif not move_to_recycle_bin(path):
+                raise OSError("移入回收站失败")
+        except OSError as exc:
             stats["failed"] += 1
-            stats["errors"].append(f"{path.name}：移入回收站失败")
+            stats["errors"].append(
+                f"{path.name}：{'永久删除失败' if permanent else '移入回收站失败'}（{exc}）")
+            log.warning("删除低分壁纸失败：%s（%s）", path, exc)
             continue
         try:
             cleanup_empty_dirs(cfg.save_dir, path.parent)
@@ -1090,7 +1209,7 @@ def purge_low_rated(cfg: Config, *, threshold: float = LOW_SCORE_MAX,
         try:
             db.remove(iid)
             stats["deleted"] += 1
-        except Exception as exc:      # noqa: BLE001 - 文件已进回收站，这是收尾
+        except Exception as exc:      # noqa: BLE001 - 文件已经删掉了，这是收尾
             stats["failed"] += 1
             stats["errors"].append(f"{path.name}：撤记录失败（{exc}）")
 

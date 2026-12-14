@@ -15,7 +15,7 @@ APP_NAME = "WallpaperPicker"
 # 所以日志直接走标准库，logger 名字和 logsetup 的命名规则保持一致（能继承配置）。
 _log = logging.getLogger(f"{APP_NAME}.config")
 APP_DIR_NAME = "auto_wallpaper"
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
 
 # 低分线（2026-12-10）。打到这个分数及以下的壁纸会被判为"不要了"：
 # 打分当场就回退桌面 + 把这张移入回收站，历史遗留的靠设置页「清理低分壁纸」批量清。
@@ -269,6 +269,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # **不动 API 调用次数**，只是换了个 q 参数。上限 0.25——再高就不叫惊喜了。
     "pref_explore_p": 0.12,          # 走探索通道的概率，0 = 关掉
     "pref_explore_cooldown": 3,      # 两次探索之间至少隔几次普通换图
+    # 「随机换一张」时**不下载新图**、直接从本地图库里复用一张的概率与最低分
+    # （2026-12-14）。复用只挑"你打过 `pref_reuse_min_score` 分及以上"的图，
+    # 而且只在你没有指定关键词时发生——指定了主题却给你一张别的，等于没按你说的做。
+    "pref_reuse_p": 0.20,            # 0 = 关掉，只在本地图库挑
+    "pref_reuse_min_score": 7.0,     # 复用的最低评分（0-10）
     "pref_min_idf_images": 10,       # 样本少于这个数时 IDF 过滤不启用
     "pref_idf_cutoff": 0.5,          # 出现率超过这个比例视为通用词，权重压成 0
     # 内容分五个维度的权重（绝对值不重要，`_weighted_mean` 按"实际存在的维度"

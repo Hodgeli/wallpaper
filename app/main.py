@@ -69,7 +69,10 @@ def run_random(silent: bool = False, keyword: str | None = None,
             _message_box(f"未预期的错误：{exc}\n\n日志：{LOG_DIR}", "随机换壁纸失败")
         return 1
 
-    log.info("完成：%s", record.get("path"))
+    if record.get("_library_reuse"):
+        log.info("完成（复用本地图库，未下载）：%s", record.get("path"))
+    else:
+        log.info("完成：%s", record.get("path"))
     _maybe_prompt_rating(record, silent=silent)
     return 0
 

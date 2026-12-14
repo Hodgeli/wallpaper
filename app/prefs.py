@@ -591,6 +591,11 @@ ADV_PARAM_SPECS: tuple[tuple[str, str, float, float, float, str], ...] = (
      "0 = 关掉。上限 0.25——再高就不叫惊喜，叫系统坏了。"),
     ("pref_explore_cooldown", "惊喜冷却（次）", 0, 50, 1,
      "两次惊喜之间至少隔几次普通换图。连着两张跨界图会让人觉得它不懂你。"),
+    ("pref_reuse_p", "复用图库概率", 0.0, 1.0, 0.05,
+     "「随机换一张」时以多大概率**不下载新图**，直接从本地图库里挑一张你打过"
+     "高分的。0 = 关掉；1.0 = 每次都复用（调试用）。只在你没指定关键词时生效。"),
+    ("pref_reuse_min_score", "复用图库的最低分", 0.0, 10.0, 0.5,
+     "只有评分不低于这个分数的图才会被复用。低于它的图你其实不想再看。"),
     # 这一项不归 `PrefParams` 管（它只服务打分窗，不参与选图），上下限写在这里
     # 是为了让面板的校验和打分窗自己的夹取**同一份**。
     ("pref_ask_timeout", "打分窗超时（秒）", 5, 600, 5,
@@ -621,6 +626,7 @@ class PrefParams:
         "weight_cap", "temp", "floor", "min_idf_images", "idf_cutoff",
         "w_theme", "w_style", "w_resolution", "w_color", "w_category",
         "keyword_floor", "explore_p", "explore_cooldown",
+        "reuse_p", "reuse_min_score",
         "decay_mode", "half_life_count",
     )
 
@@ -667,6 +673,13 @@ class PrefParams:
                                         _D["pref_explore_p"]), 0.0, 0.25)
         self.explore_cooldown = clamp(as_int(cfg.get("pref_explore_cooldown"),
                                             _D["pref_explore_cooldown"]), 0, 50)
+        # 「随机换一张」时直接从本地图库复用的概率与门槛（2026-12-14）。
+        # 上限 1.0 就是"永远复用"，调试时有用；下限 0 = 关掉这条通道。
+        self.reuse_p = clamp(as_float(cfg.get("pref_reuse_p"),
+                                      _D["pref_reuse_p"]), 0.0, 1.0)
+        self.reuse_min_score = clamp(
+            as_float(cfg.get("pref_reuse_min_score"), _D["pref_reuse_min_score"]),
+            0.0, 10.0)
         # 衰减方式（N22）：认不出来的值一律回默认的 "time"，别让一个手改坏的
         # 字符串把"衰减"整个变成空操作。
         mode = str(cfg.get("pref_decay_mode") or _D["pref_decay_mode"]).strip().lower()
@@ -1356,6 +1369,27 @@ class PreferenceStore:
             self._dirty = True
             return True
 
+    def drop_ratings_for(self, image_id: str) -> int:
+        """删掉**同一张图**的全部评分明细，返回删了几条。
+
+        给"再次打分覆盖旧数据"用（2026-12-14）：一张图既留 8 分又留 2 分的话，
+        统计会被两次更新来回拉扯，而用户看到的是"我把它改成了 2 分"。
+        调用方**必须**跟着调 `rebuild_from_ratings()`——否则统计里还留着旧分数。
+        """
+        iid = str(image_id or "").strip()
+        if not iid:
+            return 0
+        with self._lock:
+            before = len(self.ratings)
+            self.ratings = [
+                r for r in self.ratings
+                if str(r.get("image_id") or "").strip() != iid
+            ]
+            removed = before - len(self.ratings)
+            if removed:
+                self._dirty = True
+            return removed
+
     # ---------------------------------------------------------- 反差探索
     def _theme_candidates(self, p: PrefParams, now: datetime) -> list[str]:
         """能当"你喜欢的主题"用的词。"""
@@ -1769,6 +1803,19 @@ def apply_rating(record: dict[str, Any], result: dict[str, Any],
                                    str(cfg.get("fill_mode") or "fill"))
         except Exception:      # noqa: BLE001
             fit = None
+
+        # 同一张图再次打分 → **覆盖**旧明细（2026-12-14）。只在这一条"正常打分"
+        # 分支做：`rejected` / `skipped` / `reused` 各自是另一种语义，不该把用户
+        # 之前认真打的分抹掉。先删旧行再重放统计，最后把这一条记进去。
+        drop = getattr(store, "drop_ratings_for", None)
+        if callable(drop):
+            try:
+                removed = drop(iid)
+                if removed:
+                    store.rebuild_from_ratings(cfg)
+                    log.info("同一张图再次打分，已覆盖 %d 条旧明细：%s", removed, iid)
+            except Exception as exc:      # noqa: BLE001 - 覆盖失败就退回"追加"
+                log.warning("覆盖旧评分失败（按新增处理）：%s", exc)
 
         store.record_rating(
             image_id=iid,
