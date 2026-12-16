@@ -15,7 +15,7 @@ APP_NAME = "WallpaperPicker"
 # 所以日志直接走标准库，logger 名字和 logsetup 的命名规则保持一致（能继承配置）。
 _log = logging.getLogger(f"{APP_NAME}.config")
 APP_DIR_NAME = "auto_wallpaper"
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.6.1"
 
 # 低分线（2026-12-10）。打到这个分数及以下的壁纸会被判为"不要了"：
 # 打分当场就回退桌面 + 把这张移入回收站，历史遗留的靠设置页「清理低分壁纸」批量清。
@@ -241,7 +241,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "sort_desc": True,
     },
     # 窗口几何（首次为 None，由程序决定）
-    "window": {"w": 1440, "h": 900, "x": None, "y": None},
+    "window": {"w": 1440, "h": 900, "x": None, "y": None, "zoomed": False},
     # 界面版本号：用于把老配置里的窗口尺寸一次性升上来
     "ui_rev": 2,
 
@@ -274,6 +274,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 而且只在你没有指定关键词时发生——指定了主题却给你一张别的，等于没按你说的做。
     "pref_reuse_p": 0.20,            # 0 = 关掉，只在本地图库挑
     "pref_reuse_min_score": 7.0,     # 复用的最低评分（0-10）
+    # 从已下载图库自动挖掘关键词（2026-12-16）。高分图的 tags 与人工维护的
+    # `SEARCHABLE_TAGS` 取交集、排除回声/负面标签后，增量并入 `learned_keywords`
+    # （与手填的 `default_keyword` 分区，手动词永不被自动删）。
+    "learned_keywords": "",          # 自动维护区（逗号分隔），生效池 = default + learned
+    "pref_auto_keywords": False,     # 自动维护开关（默认关：先走建议模式）
+    "pref_auto_keyword_max": 5,      # 自动词数量上限
+    "pref_auto_keyword_add": 2,      # 每轮最多新增几个
+    "pref_auto_keyword_cooldown": 10,  # 两次自动更新之间至少隔多少条新评分
+    "pref_mine_min_score": 7.0,      # 标签挖掘的正向样本最低分（0-10）
+    "pref_keyword_pool_max": 24,     # 生效关键词池上限（手动词不计入淘汰）
     "pref_min_idf_images": 10,       # 样本少于这个数时 IDF 过滤不启用
     "pref_idf_cutoff": 0.5,          # 出现率超过这个比例视为通用词，权重压成 0
     # 内容分五个维度的权重（绝对值不重要，`_weighted_mean` 按"实际存在的维度"
@@ -411,7 +421,7 @@ class Config:
         if size == _LEGACY_WINDOW:
             self._data["window"] = {
                 "w": _CURRENT_WINDOW[0], "h": _CURRENT_WINDOW[1],
-                "x": win.get("x"), "y": win.get("y"),
+                "x": win.get("x"), "y": win.get("y"), "zoomed": False,
             }
         self._data["ui_rev"] = DEFAULT_CONFIG["ui_rev"]
         self.save()
@@ -500,6 +510,15 @@ class Config:
         if y is not None:
             y = _clamp(y, -_GEOM_MAX, _GEOM_MAX)
         return width, height, x, y
+
+    def window_maximized(self) -> bool:
+        """上次关闭时主窗口是否处于最大化状态。
+
+        单独一个方法而不是塞进 `window_geometry()` 的返回值：那个 4 元组
+        是单测锁着的契约，改签名会牵动一圈调用点。键没登记/被手改坏时按 False。
+        """
+        w = self.get("window")
+        return bool(w.get("zoomed")) if isinstance(w, dict) else False
 
     def history_view(self) -> dict[str, Any]:
         """历史页的视图状态（列宽 / 隐藏的列 / 排序列 / 排序方向）。

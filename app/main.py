@@ -158,6 +158,10 @@ def _maybe_prompt_rating(record: dict, *, silent: bool = False) -> None:
                 # 这条路没有状态栏，收据只能写日志。
                 from .service import handle_rating_result
                 res = handle_rating_result(record, result, cfg)
+                kw_info = res.get("keywords")
+                if kw_info and kw_info.get("changed"):
+                    logger.info("默认关键词已自动更新：新增 %s / 淘汰 %s",
+                                kw_info.get("added"), kw_info.get("dropped"))
                 outcome = res.get("outcome") or {}
                 if res["reason"] == "reverted":
                     if outcome.get("rolled_back"):

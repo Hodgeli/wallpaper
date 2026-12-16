@@ -27,6 +27,7 @@ from ..config import (
 from ..logsetup import get_logger
 from ..prefs import ADV_PARAM_SPECS
 from . import theme
+from .widgets import bind_dynamic_wrap, iter_wrapped_hints
 
 log = get_logger("ui.prefs_panel")
 
@@ -103,6 +104,8 @@ class PrefsPanel(ttk.Labelframe):
         self.pal = app.pal
         self.columnconfigure(1, weight=1)
         self._build()
+        # 提示文字的折行宽度跟着面板宽度走：窗口缩放后不会停在固定 760px。
+        bind_dynamic_wrap(self, iter_wrapped_hints(self), padding=34, min_width=260)
         self.refresh()
 
     # ================================================================= 构建
@@ -122,6 +125,23 @@ class PrefsPanel(ttk.Labelframe):
             text="关掉后完全不弹窗、也不影响选图（回到纯均匀随机）；"
                  "已经学到的统计会保留，重新打开即可继续。",
             style="Hint.TLabel",
+        ).grid(row=row, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 8))
+        row += 1
+
+        # ---------------------------------------------------- 自动维护关键词
+        self.var_auto_kw = tk.BooleanVar()
+        ttk.Checkbutton(
+            self, text="按偏好自动维护默认关键词（写入自动维护区，手填的词不动）",
+            variable=self.var_auto_kw, command=self._on_toggle_auto_kw,
+        ).grid(row=row, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 2))
+        row += 1
+        ttk.Label(
+            self,
+            text="开启后，每次评分并满足冷却条件时，会从图库高分图的标签里挖掘可搜索的新词"
+                 "（仅限白名单，排除回声与负面标签）。\n"
+                 "新词并入「默认关键词」的自动维护区；表现差的自动词会被淘汰，"
+                 "手填的词永不自动删除。",
+            style="Hint.TLabel", wraplength=760, justify="left",
         ).grid(row=row, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 8))
         row += 1
 
@@ -294,6 +314,10 @@ class PrefsPanel(ttk.Labelframe):
             self.var_enabled.set(bool(self.cfg.get("pref_enabled", True)))
         except Exception as exc:      # noqa: BLE001
             log.warning("读取偏好开关失败：%s", exc)
+        try:
+            self.var_auto_kw.set(bool(self.cfg.get("pref_auto_keywords", False)))
+        except Exception as exc:      # noqa: BLE001
+            log.warning("读取自动维护关键词开关失败：%s", exc)
         self._sync_adv()
         self._sync_quick()
         self._sync_decay()
@@ -471,6 +495,41 @@ class PrefsPanel(ttk.Labelframe):
             log.error("保存偏好开关失败：%s", exc)
             messagebox.showerror("保存失败", str(exc), parent=self)
 
+    def _on_toggle_auto_kw(self) -> None:
+        """自动维护关键词开关：立即生效并落盘（和偏好总开关一个套路）。"""
+        try:
+            on = bool(self.var_auto_kw.get())
+            self.cfg.set("pref_auto_keywords", on)
+            self.cfg.save()
+            self.app.set_status(
+                "已开启自动维护默认关键词" if on else "已关闭自动维护默认关键词", "ok")
+            if on:
+                self._run_auto_keywords_now()
+        except Exception as exc:      # noqa: BLE001
+            log.error("保存自动维护关键词开关失败：%s", exc)
+            messagebox.showerror("保存失败", str(exc), parent=self)
+
+    def _run_auto_keywords_now(self) -> None:
+        """开启时立即按当前图库算一次（不等下一条评分）。失败只记日志。"""
+        try:
+            from ..prefs import auto_update_keywords
+            from ..store import get_store
+            info = auto_update_keywords(
+                self.cfg, get_store().all(), force=True)
+            if not info:
+                return
+            if info.get("changed"):
+                self.app.on_keywords_updated(info)
+            parts = []
+            if info.get("added"):
+                parts.append("新增 " + "、".join(info["added"]))
+            if info.get("dropped"):
+                parts.append("淘汰 " + "、".join(info["dropped"]))
+            if parts:
+                self.app.set_status("默认关键词已更新：" + "；".join(parts), "ok")
+        except Exception as exc:      # noqa: BLE001
+            log.warning("立即自动维护关键词失败：%s", exc)
+
     def _collect_adv(self) -> dict[str, Any] | None:
         """从高级参数里读出配置。有任何一项不合法就返回 None 并提示。
 
@@ -614,6 +673,15 @@ class PrefsPanel(ttk.Labelframe):
             from ..prefs import get_prefs
             get_prefs().reset()
             get_prefs().save()
+            # 自动维护区是"学出来的"——重置学习时一并清掉；手填的默认关键词不动
+            if self.cfg.get("learned_keywords"):
+                self.cfg.set("learned_keywords", "")
+                self.cfg.save()
+                try:
+                    self.app.on_keywords_updated({"manual": [], "auto": [],
+                                                  "added": [], "dropped": []})
+                except Exception:      # noqa: BLE001
+                    pass
             self.refresh()
             self.app.set_status("偏好学习已重置", "ok")
             log.info("用户重置了偏好学习")

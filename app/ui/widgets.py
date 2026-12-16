@@ -45,6 +45,78 @@ LOCAL_SORTS: tuple[tuple[str, str], ...] = (
 )
 
 
+def iter_wrapped_hints(root: tk.Misc, exclude: tk.Misc | None = None) -> list[ttk.Label]:
+    """找出容器里所有「带折行」的灰色提示标签。
+
+    只收集原本就设了 `wraplength` 的（长说明文字），不碰短小的行内标签
+    （如「共 N 张」），否则它们会被压成两行。
+    """
+    out: list[ttk.Label] = []
+
+    def walk(widget: tk.Misc) -> None:
+        for child in widget.winfo_children():
+            if exclude is not None and child is exclude:
+                continue
+            try:
+                if (isinstance(child, ttk.Label)
+                        and str(child.cget("style")) == "Hint.TLabel"):
+                    try:
+                        wrap = float(child.cget("wraplength") or 0)
+                    except (TypeError, ValueError):
+                        wrap = 0.0
+                    try:
+                        text = str(child.cget("text") or "")
+                    except tk.TclError:
+                        text = ""
+                    # 长说明文字（原本有 wraplength，或文本本身就超过一行）才收；
+                    # 「共 N 张」这类短行内标签不动。
+                    if wrap > 0 or len(text) > 24:
+                        out.append(child)
+            except tk.TclError:
+                pass
+            walk(child)
+
+    walk(root)
+    return out
+
+
+def bind_dynamic_wrap(container: tk.Misc, labels: list[ttk.Label], *,
+                      padding: int = 40, min_width: int = 240) -> None:
+    """让提示标签的 `wraplength` 跟着容器宽度走（窗口缩放后重新排版）。
+
+    固定 `wraplength=760` 的毛病：窗口变宽时文字仍提前在 760px 处折断，
+    变窄时又可能溢出容器；固定像素还不随 DPI/字号变化。这里改成
+    「容器宽度 - padding」，并按 2px 阈值去重，避免 Configure 回环。
+    """
+    labels = list(labels)
+    if not labels:
+        return
+    state: dict[str, int | None] = {"wrap": None}
+
+    def _apply(width: int) -> None:
+        if width <= 1:
+            return
+        wrap = max(int(min_width), int(width) - int(padding))
+        if state["wrap"] is not None and abs(wrap - int(state["wrap"])) < 2:
+            return
+        state["wrap"] = wrap
+        for lbl in labels:
+            try:
+                lbl.configure(wraplength=wrap, justify="left")
+            except tk.TclError:
+                pass
+
+    def _on_configure(event: tk.Event) -> None:
+        if event.widget is container:
+            _apply(int(event.width))
+
+    container.bind("<Configure>", _on_configure, add="+")
+    try:
+        container.after_idle(lambda: _apply(container.winfo_width()))
+    except tk.TclError:
+        pass
+
+
 def open_scaled(path, width: int, height: int) -> Image.Image:
     """打开图片并等比缩放到给定框内。
 

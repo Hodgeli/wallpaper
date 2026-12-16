@@ -28,6 +28,7 @@ from ..logsetup import get_logger
 from ..service import migrate_wallpapers, split_keywords
 from ..winwall import auto_resolution_text, describe_displays, open_in_explorer
 from .prefs_panel import PrefsPanel
+from .widgets import bind_dynamic_wrap, iter_wrapped_hints
 
 log = get_logger("ui.settings")
 
@@ -142,12 +143,14 @@ class SettingsTab(ttk.Frame):
         ttk.Button(g2, text="按偏好优化",
                    command=self._optimize_keywords).grid(row=0, column=2,
                                                          sticky="w", pady=8, padx=(0, 10))
-        ttk.Label(g2, text="可填多个，用逗号隔开（如 cyberpunk, anime, space）。"
-                           "「随机换一张」每次从里面随机取一个，搜索页关键词框留空时也这样。\n"
-                           "整个留空时回落到内置分类（nature、cyberpunk…）。"
-                           "注意 wallhaven 只认英文关键词。",
-                  style="Hint.TLabel").grid(row=1, column=0, columnspan=2, sticky="w",
-                                            padx=10, pady=(0, 10))
+        self.lbl_keyword_hint = ttk.Label(
+            g2, text="可填多个，用逗号隔开（如 cyberpunk, anime, space）。"
+                     "「随机换一张」每次从里面随机取一个，搜索页关键词框留空时也这样。\n"
+                     "整个留空时回落到内置分类（nature、cyberpunk…）。"
+                     "注意 wallhaven 只认英文关键词。",
+            style="Hint.TLabel")
+        self.lbl_keyword_hint.grid(row=1, column=0, columnspan=2, sticky="w",
+                                   padx=10, pady=(0, 10))
 
         ttk.Label(g2, text="默认分辨率").grid(row=2, column=0, sticky="w", padx=10, pady=(0, 8))
         self.var_resolution = tk.StringVar()
@@ -369,6 +372,10 @@ class SettingsTab(ttk.Frame):
         self.lbl_saved.pack(side="left", padx=10)
 
         self._refresh_cache_label()
+        # 本页的灰色提示文字折行宽度跟随窗口宽度；偏好面板自己管自己的。
+        bind_dynamic_wrap(
+            canvas, iter_wrapped_hints(holder, exclude=self.prefs_panel),
+            padding=56, min_width=280)
 
     # ================================================================= 数据
     def load_from_config(self) -> None:
@@ -379,6 +386,7 @@ class SettingsTab(ttk.Frame):
         self.var_naming.set(NAMING_MODES.get(naming, NAMING_MODES["keyword_res_id"]))
 
         self.var_keyword.set(cfg.get("default_keyword") or "")
+        self._refresh_keyword_hint()
 
         res = (cfg.get("resolution") or "auto").strip()
         self._custom_res = None
@@ -639,6 +647,34 @@ class SettingsTab(ttk.Frame):
         except tk.TclError:
             return None
 
+    def _refresh_keyword_hint(self) -> None:
+        """更新「默认关键词」下方的提示，把自动维护区里的词展示出来。"""
+        try:
+            learned = split_keywords(self.cfg.get("learned_keywords"))
+        except Exception:      # noqa: BLE001
+            learned = []
+        base = ("可填多个，用逗号隔开（如 cyberpunk, anime, space）。"
+                "「随机换一张」每次从里面随机取一个，搜索页关键词框留空时也这样。\n"
+                "整个留空时回落到内置分类（nature、cyberpunk…）。"
+                "注意 wallhaven 只认英文关键词。")
+        if learned:
+            base += ("\n偏好自动补充的关键词（生效时会和上面的词一起参与抽取）："
+                     + "、".join(learned))
+        else:
+            base += "\n偏好自动补充的关键词：暂无（可在「偏好学习」里开启自动维护）"
+        try:
+            self.lbl_keyword_hint.configure(text=base)
+        except tk.TclError:
+            pass
+
+    def refresh_keywords_from_config(self) -> None:
+        """自动维护改了配置后，把输入框和提示同步过来（不碰其它设置项）。"""
+        try:
+            self.var_keyword.set(self.cfg.get("default_keyword") or "")
+        except tk.TclError:
+            pass
+        self._refresh_keyword_hint()
+
     def _add_keyword(self, word: str) -> None:
         """把候选词追加进「默认关键词」输入框（N17）。
 
@@ -666,7 +702,14 @@ class SettingsTab(ttk.Frame):
         try:
             from ..prefs import suggest_keywords
             pool = split_keywords(self.var_keyword.get())
-            info = suggest_keywords(pool, self.cfg)
+            try:
+                records = self.app.store.all()
+            except Exception:      # noqa: BLE001 - 读不到图库就退回只按统计
+                records = None
+            info = suggest_keywords(
+                pool, self.cfg, records=records,
+                limit=as_int(self.cfg.get("pref_keyword_pool_max"), 24),
+                max_add=as_int(self.cfg.get("pref_auto_keyword_add"), 2))
         except Exception as exc:      # noqa: BLE001 - 这是建议，失败不影响别的
             log.warning("生成关键词建议失败：%s", exc)
             self.app.set_status(f"生成关键词建议失败：{exc}", "warn")
@@ -710,12 +753,39 @@ class SettingsTab(ttk.Frame):
         return min(10.0, max(0.0, value))
 
     def _refresh_low_count(self) -> None:
-        """在按钮旁边显示"当前阈值下有多少张"。只是个提示，失败就留空。"""
+        """在按钮旁边显示"当前阈值下有多少张**真正可删除**"。
+
+        用 `count_purge_candidates()` 而不是直接数评分明细：评分明细在批量删除后
+        会保留，直接数会把已经删掉文件、撤掉记录的旧 id 也算进去，数字永远不降。
+        失败就留空——这只是个提示。
+        """
         try:
-            from ..prefs import get_prefs
-            from ..service import low_rated_ids
-            n = len(low_rated_ids(get_prefs(), self._low_threshold()))
-            self.lbl_low.configure(text=f"共 {n} 张" if n else "没有符合条件的壁纸")
+            from ..service import count_purge_candidates
+            info = count_purge_candidates(self.cfg, self._low_threshold())
+            n = int(info.get("deletable") or 0)
+            skipped = int(info.get("skipped_current") or 0)
+            missing = int(info.get("missing") or 0)
+            outside = int(info.get("outside") or 0)
+            if n:
+                text = f"待删除 {n} 张"
+                extra = []
+                if skipped:
+                    extra.append(f"跳过 {skipped} 张")
+                if missing:
+                    extra.append(f"{missing} 张已不在本地")
+                if outside:
+                    extra.append(f"{outside} 张不在保存目录")
+                if extra:
+                    text += "（" + "，".join(extra) + "）"
+            elif skipped:
+                text = f"没有可删除的壁纸（{skipped} 张正在桌面上）"
+            elif missing:
+                text = f"没有可删除的壁纸（{missing} 张已不在本地）"
+            elif outside:
+                text = f"没有可删除的壁纸（{outside} 张不在保存目录）"
+            else:
+                text = "没有符合条件的壁纸"
+            self.lbl_low.configure(text=text)
         except Exception as exc:      # noqa: BLE001 - 提示数字，出错不该打扰用户
             log.debug("统计低分壁纸失败：%s", exc)
             try:
@@ -734,25 +804,37 @@ class SettingsTab(ttk.Frame):
         """
         threshold = self._low_threshold()
         try:
-            from ..prefs import get_prefs
-            from ..service import low_rated_ids
-            ids = low_rated_ids(get_prefs(), threshold)
+            from ..service import count_purge_candidates
+            info = count_purge_candidates(self.cfg, threshold)
         except Exception as exc:      # noqa: BLE001
             log.warning("统计低分壁纸失败：%s", exc)
             self.app.set_status(f"统计低分壁纸失败：{exc}", "warn")
             return
 
-        if not ids:
-            self.lbl_low.configure(text="没有符合条件的壁纸")
-            self.app.set_status(f"没有打过 {threshold:g} 分及以下的壁纸", "muted")
+        n = int(info.get("deletable") or 0)
+        skipped = int(info.get("skipped_current") or 0)
+        missing = int(info.get("missing") or 0)
+        outside = int(info.get("outside") or 0)
+        if n <= 0:
+            self._refresh_low_count()
+            self.app.set_status(f"没有可删除的、评分 ≤ {threshold:g} 的壁纸", "muted")
             return
 
+        detail = [f"符合条件、待删除的壁纸有 {n} 张（评分 ≤ {threshold:g}）。"]
+        extras = []
+        if skipped:
+            extras.append(f"{skipped} 张正在桌面上会跳过")
+        if missing:
+            extras.append(f"{missing} 张文件已不在")
+        if outside:
+            extras.append(f"{outside} 张不在保存目录里会跳过")
+        if extras:
+            detail.append("另外：" + "，".join(extras) + "。")
         if not messagebox.askokcancel(
             "永久删除低分壁纸",
-            f"评分记录里有 {len(ids)} 张壁纸被打过 {threshold:g} 分及以下。\n\n"
+            "\n\n".join(detail) + "\n\n"
             "它们会被从磁盘上永久删除，不进回收站，无法恢复；\n"
-            "同时从历史记录里移除。打分记录会保留。\n"
-            "正在桌面上的那张、以及文件已经不在的会跳过。\n\n"
+            "同时从历史记录里移除。打分记录会保留。\n\n"
             "确定要继续吗？",
             parent=self, icon="warning",
         ):

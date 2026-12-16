@@ -98,7 +98,7 @@ def keyword_pool(cfg: Config, override: Any = None) -> tuple[list[str], str]:
 
     来源有三种：
       "override" —— 命令行 `--keyword` 临时指定的（只对这一次运行生效）
-      "config"   —— 设置页的「默认关键词」
+      "config"   —— 设置页的「默认关键词」+ 偏好自动维护的 `learned_keywords`
       "fallback" —— 配置为空，用内置分类列表
 
     `override` 走**参数**，而不是去改全局单例的 `default_keyword`。
@@ -111,6 +111,14 @@ def keyword_pool(cfg: Config, override: Any = None) -> tuple[list[str], str]:
     if items:
         return items, "override"
     items = split_keywords(cfg.get("default_keyword"))
+    learned = split_keywords(cfg.get("learned_keywords"))
+    if learned:
+        seen = {w.lower() for w in items}
+        for word in learned:
+            key = word.lower()
+            if key not in seen:
+                seen.add(key)
+                items.append(word)
     if items:
         return items, "config"
     return list(FALLBACK_KEYWORDS), "fallback"
@@ -1028,6 +1036,26 @@ def is_low_score(result: dict[str, Any]) -> bool:
         return False
 
 
+def _auto_update_keywords_after_rating(cfg: Config, prefs: Any,
+                                       out: dict[str, Any]) -> None:
+    """评分落盘后按开关尝试自动维护 `learned_keywords`。
+
+    只在真的记了分、且 `pref_auto_keywords` 打开时干活；没到冷却/冷启动直接返回。
+    任何失败都吞掉——自动维护关键词绝不能影响"打分已经成功"这件事。
+    变更信息放进 `out["keywords"]`，供界面同步搜索框与状态栏。
+    """
+    if not out.get("recorded") or not cfg.get("pref_auto_keywords", False):
+        return
+    try:
+        from .prefs import auto_update_keywords
+        records = get_store().all()
+        info = auto_update_keywords(cfg, records, prefs=prefs)
+        if info and info.get("changed"):
+            out["keywords"] = info
+    except Exception as exc:      # noqa: BLE001
+        log.warning("自动维护默认关键词失败：%s", exc)
+
+
 def handle_rating_result(record: dict[str, Any], result: dict[str, Any],
                          cfg: Config, *, prefs: Any = None) -> dict[str, Any]:
     """把打分窗的 `result` 变成"记分 + 必要时撤图"。
@@ -1066,6 +1094,7 @@ def handle_rating_result(record: dict[str, Any], result: dict[str, Any],
             # 撤图这条路上 `discard_wallpaper` 会自己记 `rejected`——但它只在
             # **回退成功之后**才记（回退失败就到此为止），所以这里按结果如实写。
             out["recorded"] = bool((out["outcome"] or {}).get("rolled_back"))
+            _auto_update_keywords_after_rating(cfg, prefs, out)
             return out
 
         from .prefs import apply_rating
@@ -1080,6 +1109,7 @@ def handle_rating_result(record: dict[str, Any], result: dict[str, Any],
             out["outcome"] = discard_wallpaper(record, cfg, prefs=prefs,
                                                record_feedback=False,
                                                force_delete=True)
+        _auto_update_keywords_after_rating(cfg, prefs, out)
         return out
     except Exception as exc:      # noqa: BLE001 - 打分是附加动作，绝不能连累壁纸
         log.error("处理评分结果失败：%s", exc)
@@ -1111,6 +1141,54 @@ def low_rated_ids(prefs: Any, threshold: float = LOW_SCORE_MAX) -> list[str]:
             seen.add(iid)
             out.append(iid)
     return out
+
+
+def count_purge_candidates(cfg: Config, threshold: float = LOW_SCORE_MAX, *,
+                           store: DownloadStore | None = None,
+                           prefs: Any = None) -> dict[str, int]:
+    """统计当前阈值下**真正符合条件、可删除**的壁纸数量（不删任何东西）。
+
+    和 `purge_low_rated()` 用同一套护栏：只认评分明细里的 id、必须有下载记录
+    且文件还在、跳过桌面正在用的那张、必须在保存目录里。`low_rated_ids()` 只数
+    评分明细——文件早已删除 / 记录已撤掉的旧 id 也算在内，所以不能直接拿它的
+    长度当「待删除数量」（批量删除后评分明细是保留的，那个数字永远不降）。
+    """
+    out = {"total": 0, "deletable": 0, "skipped_current": 0,
+           "missing": 0, "outside": 0}
+    try:
+        db = get_store() if store is None else store
+        if prefs is None:
+            from .prefs import get_prefs
+            prefs = get_prefs()
+        ids = low_rated_ids(prefs, threshold)
+        out["total"] = len(ids)
+        if not ids:
+            return out
+        try:
+            current = get_current_wallpaper()
+        except Exception:             # noqa: BLE001 - 读不到就当没有当前壁纸
+            current = ""
+        save_dir = cfg.save_dir
+        for iid in ids:
+            rec = db.get(iid)
+            if not rec:
+                out["missing"] += 1
+                continue
+            path = Path(str(rec.get("path") or ""))
+            if current and path and same_path(path, current):
+                out["skipped_current"] += 1
+                continue
+            if not path.is_file():
+                out["missing"] += 1
+                continue
+            if not _inside_save_dir(path, save_dir):
+                out["outside"] += 1
+                continue
+            out["deletable"] += 1
+        return out
+    except Exception as exc:          # noqa: BLE001 - 只是提示数字
+        log.debug("统计待删除低分壁纸失败：%s", exc)
+        return out
 
 
 def purge_low_rated(cfg: Config, *, threshold: float = LOW_SCORE_MAX,

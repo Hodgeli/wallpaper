@@ -596,6 +596,16 @@ ADV_PARAM_SPECS: tuple[tuple[str, str, float, float, float, str], ...] = (
      "高分的。0 = 关掉；1.0 = 每次都复用（调试用）。只在你没指定关键词时生效。"),
     ("pref_reuse_min_score", "复用图库的最低分", 0.0, 10.0, 0.5,
      "只有评分不低于这个分数的图才会被复用。低于它的图你其实不想再看。"),
+    ("pref_mine_min_score", "标签挖掘最低分", 0.0, 10.0, 0.5,
+     "从已下载图库挖关键词时，只有评分不低于这个分数的图才提供正面证据。"),
+    ("pref_auto_keyword_max", "自动关键词上限", 1, 20, 1,
+     "偏好自动维护区（learned_keywords）最多保留几个词。手填的默认关键词不占这个名额。"),
+    ("pref_auto_keyword_add", "每轮最多新增", 1, 10, 1,
+     "每次自动更新最多往自动维护区加几个新词，防止关键词池一次膨胀。"),
+    ("pref_auto_keyword_cooldown", "自动更新冷却（次）", 0, 200, 1,
+     "两次自动更新之间至少隔多少次新评分。0 = 每次评分后都检查。"),
+    ("pref_keyword_pool_max", "关键词池上限", 1, 100, 1,
+     "手填 + 自动关键词合计的目标上限；超出手动词数时不再自动追加。"),
     # 这一项不归 `PrefParams` 管（它只服务打分窗，不参与选图），上下限写在这里
     # 是为了让面板的校验和打分窗自己的夹取**同一份**。
     ("pref_ask_timeout", "打分窗超时（秒）", 5, 600, 5,
@@ -954,6 +964,9 @@ class PreferenceStore:
         # 有效评分的序号（只数非跳过的）。**"按次数衰减"（N22）靠它算跨度**——
         # 不另存"某个 Stat 上次更新是第几次"，那样两个计数器迟早对不上。
         self.rating_seq = 0
+        # 自动维护关键词的状态（2026-12-16）：last_seq 用于冷却判断，
+        # auto_words 是最近一次写入 `learned_keywords` 的自动词列表。
+        self.keyword_auto: dict[str, Any] = {}
         self.ratings: list[dict[str, Any]] = []
         self.skip_count = 0
         self._dirty = False
@@ -1057,6 +1070,14 @@ class PreferenceStore:
                 }
             self.explore_last_at = as_int(raw.get("explore_last_at"), 0)
             self.rating_seq = as_int(raw.get("rating_seq"), 0)
+            auto = raw.get("keyword_auto")
+            if isinstance(auto, dict):
+                self.keyword_auto = {
+                    "last_seq": as_int(auto.get("last_seq"), 0),
+                    "auto_words": [str(w) for w in (auto.get("auto_words") or [])
+                                   if str(w).strip()],
+                    "updated_at": str(auto.get("updated_at") or ""),
+                }
 
     def _backup_bad_file(self) -> Path | None:
         """把读不动的那份偏好数据改名留证。改名失败就保持原样（不删、不覆盖）。"""
@@ -1094,6 +1115,7 @@ class PreferenceStore:
                 "combo_neg": self.combo_neg,
                 "explore_last_at": self.explore_last_at,
                 "rating_seq": self.rating_seq,
+                "keyword_auto": self.keyword_auto,
             }
             tmp = self.path.with_suffix(".json.tmp")
             try:
@@ -1649,6 +1671,7 @@ class PreferenceStore:
             self.combo_neg.clear()
             self.explore_last_at = 0
             self.rating_seq = 0
+            self.keyword_auto = {}
             self._dirty = True
             # 「重新开始学习」是用户**明确**要求清空，这时候不该被 `_read_ok`
             # 拦着——和 `Config.reset()` 同一个道理。
@@ -1926,12 +1949,132 @@ def preview_top(cfg: Config, kind: str = "theme", limit: int = 8,
         return []
 
 
+def _norm_kw(word: Any) -> str:
+    """关键词归一化：去首尾空白、连续空白压一个、转小写。"""
+    return " ".join(str(word or "").split()).lower()
+
+
+def mine_library_keywords(records: Iterable[dict[str, Any]],
+                          pool: Iterable[str] = (), cfg: Config | None = None, *,
+                          prefs: PreferenceStore | None = None,
+                          min_score: float | None = None,
+                          add_score: float = 5.8,
+                          min_support: int = 2,
+                          limit: int = 2) -> dict[str, Any]:
+    """从已下载图库的 tags 里挖可当搜索关键词的词（2026-12-16）。
+
+    只用**正向样本**（评分 ≥ `pref_mine_min_score`，默认 7）的图，且满足：
+
+    * 候选词必须在人工维护的 `SEARCHABLE_TAGS` 白名单里——tags 里大量
+      `smiling` / `centered` / `watermarked` 这类"好图上常见但不能拿去搜"的词，
+      绝不能自动放行；
+    * 排除**回声**：标签等于这张图的来源 `keyword` 时不算新方向；
+    * 负面证据：评分 ≤ 3 / `rejected` 的图里出现次数 ≥ 正向次数的词不要；
+    * 正向支持 ≥ `min_support`（默认 2 张图），标签层衰减均分 ≥ `add_score`；
+    * 已在当前池里的词不重复。
+
+    返回 `{"add": [...], "candidates": [(词, 均分, 正向支持数)], "positive": N}`。
+    **纯计算、不写配置**；落不落盘由调用方决定。
+    """
+    out: dict[str, Any] = {"add": [], "candidates": [], "positive": 0}
+    try:
+        cfg = cfg or get_config()
+        p = PrefParams(cfg)
+        if not p.enabled:
+            return out
+        store = prefs if prefs is not None else get_prefs()
+        if min_score is None:
+            min_score = clamp(as_float(cfg.get("pref_mine_min_score"),
+                                       _D["pref_mine_min_score"]), 0.0, 10.0)
+        min_score = float(min_score)
+
+        rec_by_id: dict[str, dict[str, Any]] = {}
+        for rec in records or ():
+            if isinstance(rec, dict) and str(rec.get("id") or "").strip():
+                rec_by_id[str(rec["id"]).strip()] = rec
+
+        # 每张图只看**最近一次**有效评分（复用了同一张图再打分时以最新为准）
+        latest: dict[str, dict[str, Any]] = {}
+        for row in getattr(store, "ratings", None) or ():
+            if not isinstance(row, dict) or row.get("skipped"):
+                continue
+            iid = str(row.get("image_id") or "").strip()
+            if iid:
+                latest[iid] = row
+
+        whitelist = {w.lower(): w for w in SEARCHABLE_TAGS}
+        pool_keys = {_norm_kw(w) for w in pool or () if _norm_kw(w)}
+
+        pos_cnt: dict[str, int] = {}
+        neg_cnt: dict[str, int] = {}
+        pos_scores: dict[str, list[float]] = {}
+        n_pos = 0
+        for iid, row in latest.items():
+            total = (REJECT_SCORE if row.get("rejected")
+                     else _opt_float(row.get("total"), NEUTRAL))
+            if total >= min_score:
+                n_pos += 1
+            rec = rec_by_id.get(iid) or {}
+            raw_tags = rec.get("tags")
+            if not isinstance(raw_tags, list) or not raw_tags:
+                raw_tags = list(row.get("themes") or []) + list(row.get("styles") or [])
+            src_kw = _norm_kw(row.get("keyword") or rec.get("keyword") or "")
+            seen: set[str] = set()
+            for raw_tag in raw_tags:
+                key = _norm_kw(raw_tag)
+                if not key or key in seen or key not in whitelist:
+                    continue
+                seen.add(key)
+                if total >= min_score:
+                    if key == src_kw:
+                        continue          # 回声：就是靠这个词搜出来的
+                    pos_cnt[key] = pos_cnt.get(key, 0) + 1
+                    pos_scores.setdefault(key, []).append(total)
+                elif total <= 3.0:
+                    neg_cnt[key] = neg_cnt.get(key, 0) + 1
+        out["positive"] = n_pos
+
+        # 标签层衰减均分（和 suggest_keywords 同一个索引）
+        tag_index: dict[str, float] = {}
+        for table in (store.theme_stats, store.style_stats):
+            for name, stat in table.items():
+                if stat.count <= 0:
+                    continue
+                key = _norm_kw(name)
+                avg = store.decayed(stat, p)
+                if key not in tag_index or avg > tag_index[key]:
+                    tag_index[key] = avg
+
+        candidates: list[tuple[float, int, str]] = []
+        for key, cnt in pos_cnt.items():
+            if key in pool_keys or cnt < min_support:
+                continue
+            if neg_cnt.get(key, 0) >= cnt:
+                continue
+            avg = tag_index.get(key)
+            if avg is None:
+                avg = sum(pos_scores.get(key) or [NEUTRAL]) / max(1, len(pos_scores.get(key) or []))
+            if avg < add_score:
+                continue
+            candidates.append((avg, cnt, whitelist[key]))
+        candidates.sort(key=lambda x: (-x[0], -x[1], x[2]))
+        take = max(0, int(limit))
+        out["candidates"] = [(w, round(a, 3), c) for a, c, w in candidates]
+        out["add"] = [w for _a, _c, w in candidates[:take]]
+        return out
+    except Exception as exc:      # noqa: BLE001 - 建议失败不该影响任何事
+        log.warning("从图库挖掘关键词失败：%s", exc)
+        return out
+
+
 def suggest_keywords(pool: Iterable[str], cfg: Config | None = None, *,
                      prefs: PreferenceStore | None = None,
                      keep_score: float = 5.5,
                      add_score: float = 5.8,
                      min_count: float = 2.0,
-                     limit: int = 18) -> dict[str, list[str]]:
+                     limit: int = 18,
+                     records: Iterable[dict[str, Any]] | None = None,
+                     max_add: int | None = None) -> dict[str, list[str]]:
     """按当前学到的偏好给「默认关键词」做一次体检（2026-12-10 加）。
 
     三件事，对应"扩充 / 去低分 / 按高分属性补词"：
@@ -2020,6 +2163,18 @@ def suggest_keywords(pool: Iterable[str], cfg: Config | None = None, *,
         # 候选**先全部收集、再按均分排序、最后截断**。不能边扫边截：
         # `SEARCHABLE_TAGS` 的顺序是"人工分类顺序"，按那个顺序截断会把
         # 均分更高的词挤掉（`cityscape` 6.05 就被排在前面的 `city` 5.98 顶掉了）。
+        #
+        # 传了 `records`（已下载图库）时，**标签层证据**还要再过一遍
+        # `mine_library_keywords` 的筛子：正向支持 ≥2、非回声、净正面。
+        # 关键词层证据（真正搜过这个词的评分）不受影响。
+        mined_map: dict[str, float] = {}
+        if records is not None:
+            mined = mine_library_keywords(
+                records, current, cfg, prefs=store,
+                add_score=add_score, limit=1000)
+            mined_map = {str(w).lower(): float(a)
+                         for w, a, _c in mined.get("candidates") or ()}
+
         candidates: list[tuple[float, str]] = []
         for word in SEARCHABLE_TAGS:
             key = word.lower()
@@ -2029,10 +2184,17 @@ def suggest_keywords(pool: Iterable[str], cfg: Config | None = None, *,
             got = kw if kw is not None and kw[1] >= min_count else tag_score_of(word)
             if got is None or got[1] < min_count or got[0] < add_score:
                 continue
+            if (records is not None
+                    and not (kw is not None and kw[1] >= min_count)
+                    and key not in mined_map):
+                continue
             seen.add(key)
             candidates.append((got[0], word))
         candidates.sort(key=lambda x: (-x[0], x[1]))
-        add = [w for _s, w in candidates[:max(0, max(1, limit) - len(keep))]]
+        slots = max(0, max(1, limit) - len(keep))
+        if max_add is not None:
+            slots = min(slots, max(0, int(max_add)))
+        add = [w for _s, w in candidates[:slots]]
 
         return {"keep": keep, "drop": drop, "add": add,
                 "keywords": keep + add}
@@ -2040,6 +2202,104 @@ def suggest_keywords(pool: Iterable[str], cfg: Config | None = None, *,
         log.warning("生成关键词建议失败：%s", exc)
         return {"keep": list(pool or []), "drop": [], "add": [],
                 "keywords": list(pool or [])}
+
+
+def auto_update_keywords(cfg: Config | None = None,
+                         records: Iterable[dict[str, Any]] | None = None, *,
+                         prefs: PreferenceStore | None = None,
+                         force: bool = False) -> dict[str, Any] | None:
+    """按偏好自动维护 `learned_keywords`（2026-12-16）。
+
+    与手填的 `default_keyword` **分区**：手动词永不被自动删除；自动区只放
+    `mine_library_keywords` 挖出来的词，并按**关键词层**证据淘汰（均分 < 5.5
+    且样本 ≥ 3 才删，没样本不删）。
+
+    护栏：`pref_auto_keywords` 开关、冷启动（有效评分 < `pref_warmup_count` 不跑）、
+    冷却（距上次至少 `pref_auto_keyword_cooldown` 条新评分）、自动词上限
+    `pref_auto_keyword_max`、每轮新增上限 `pref_auto_keyword_add`、总池上限
+    `pref_keyword_pool_max`（手动词已超上限时不再追加）。
+
+    返回 `{"added": [...], "dropped": [...], "auto": [...], "manual": [...],
+    "changed": bool}`；没到时机或失败返回 None。**绝不抛异常**。
+    """
+    try:
+        cfg = cfg or get_config()
+        if not bool(cfg.get("pref_auto_keywords", _D["pref_auto_keywords"])):
+            return None
+        store = prefs if prefs is not None else get_prefs()
+        p = PrefParams(cfg)
+        if not p.enabled:
+            return None
+        eff = store.effective_ratings()
+        if eff < p.warmup_count:
+            return None
+
+        state = dict(getattr(store, "keyword_auto", None) or {})
+        cooldown = clamp(as_int(cfg.get("pref_auto_keyword_cooldown"),
+                                _D["pref_auto_keyword_cooldown"]), 0, 10000)
+        if not force and state and eff - as_int(state.get("last_seq"), 0) < cooldown:
+            return None
+
+        from .service import split_keywords
+        manual = split_keywords(cfg.get("default_keyword"))
+        manual_keys = {_norm_kw(w) for w in manual if _norm_kw(w)}
+        old_auto = split_keywords(cfg.get("learned_keywords"))
+
+        # 关键词层：只有"用这个词搜出来的图打了几分"才算淘汰依据
+        kw_index: dict[str, tuple[float, float]] = {}
+        for name, stat in store.keyword_stats.items():
+            if stat.count <= 0:
+                continue
+            kw_index[_norm_kw(name)] = (store.decayed(stat, p), float(stat.raw_count))
+
+        kept: list[str] = []
+        dropped: list[str] = []
+        seen: set[str] = set()
+        for word in old_auto:
+            key = _norm_kw(word)
+            if not key or key in seen or key in manual_keys:
+                continue
+            seen.add(key)
+            got = kw_index.get(key)
+            if got is not None and got[1] >= 3 and got[0] < 5.5:
+                dropped.append(word)
+                continue
+            kept.append(word)
+
+        auto_max = clamp(as_int(cfg.get("pref_auto_keyword_max"),
+                                _D["pref_auto_keyword_max"]), 1, 100)
+        add_cap = clamp(as_int(cfg.get("pref_auto_keyword_add"),
+                               _D["pref_auto_keyword_add"]), 1, 50)
+        pool_max = clamp(as_int(cfg.get("pref_keyword_pool_max"),
+                                _D["pref_keyword_pool_max"]), 1, 500)
+        slots = max(0, min(auto_max - len(kept), add_cap,
+                           pool_max - len(manual) - len(kept)))
+        added: list[str] = []
+        if slots > 0:
+            info = mine_library_keywords(
+                records or (), manual + kept, cfg, prefs=store, limit=slots)
+            kept_keys = {_norm_kw(w) for w in kept}
+            added = [w for w in info.get("add") or () if _norm_kw(w) not in kept_keys]
+
+        new_auto = kept + added
+        changed = new_auto != old_auto
+        if changed:
+            cfg.set("learned_keywords", ", ".join(new_auto))
+            cfg.save()
+        store.keyword_auto = {
+            "last_seq": eff,
+            "auto_words": list(new_auto),
+            "updated_at": _now(),
+        }
+        store.save()
+        if added or dropped:
+            log.info("自动维护关键词：新增 %s / 淘汰 %s / 当前自动词 %s",
+                     added, dropped, new_auto)
+        return {"added": added, "dropped": dropped, "auto": list(new_auto),
+                "manual": list(manual), "changed": changed}
+    except Exception as exc:      # noqa: BLE001 - 自动维护失败不能影响换壁纸
+        log.warning("自动维护关键词失败：%s", exc)
+        return None
 
 
 # --------------------------------------------------------------------- 接口

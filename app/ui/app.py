@@ -14,7 +14,7 @@ from ..config import APP_NAME, APP_VERSION, Config, get_config
 from ..images import Downloader
 from ..logsetup import get_logger
 from ..store import get_store
-from ..winwall import enable_dpi_awareness, system_dpi
+from ..winwall import enable_dpi_awareness, list_monitors, system_dpi
 from . import theme
 from .async_util import UiQueue
 from .history_tab import HistoryTab
@@ -46,7 +46,9 @@ class WallpaperPickerApp(tk.Tk):
 
         self.title(f"{APP_NAME} — wallhaven 壁纸助手 v{APP_VERSION}")
         self.minsize(1000, 640)
+        self._normal_geom: tuple[int, int, int, int] | None = None
         self._restore_geometry()
+        self.bind("<Configure>", self._on_configure, add="+")
         self._set_icon()
 
         self.client = WallhavenClient(self.cfg)
@@ -81,38 +83,116 @@ class WallpaperPickerApp(tk.Tk):
                 except tk.TclError:
                     continue
 
+    def _virtual_desktop(self) -> tuple[int, int, int, int]:
+        """所有显示器拼起来的虚拟桌面矩形 (x, y, w, h)。
+
+        用 `list_monitors()` 而不是 `winfo_screenwidth()`：后者只有主屏尺寸，
+        副屏在主屏左边时坐标是负的，只看主屏会把合法的上次位置判成"越界"。
+        """
+        try:
+            mons = list_monitors()
+        except Exception as exc:      # noqa: BLE001
+            log.debug("枚举显示器失败，按主屏处理：%s", exc)
+            mons = []
+        if not mons:
+            return 0, 0, self.winfo_screenwidth(), self.winfo_screenheight()
+        try:
+            left = min(int(m["x"]) for m in mons)
+            top = min(int(m["y"]) for m in mons)
+            right = max(int(m["x"]) + int(m["width"]) for m in mons)
+            bottom = max(int(m["y"]) + int(m["height"]) for m in mons)
+            return left, top, max(1, right - left), max(1, bottom - top)
+        except (KeyError, TypeError, ValueError):
+            return 0, 0, self.winfo_screenwidth(), self.winfo_screenheight()
+
     def _restore_geometry(self) -> None:
         w, h, x, y = self.cfg.window_geometry()
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        # 下不小于 minsize，上不超过屏幕：配置里写了 99999 时窗口会大得只剩一角，
-        # 而 `geometry()` 本身也可能对荒谬的值抛 TclError。
-        w = min(max(1000, int(w)), max(1000, sw))
-        h = min(max(640, int(h)), max(640, sh))
+        vx, vy, vw, vh = self._virtual_desktop()
+        # 下不小于 minsize，上不超过虚拟桌面：配置里写了 99999 时窗口会大得只剩
+        # 一角，而 `geometry()` 本身也可能对荒谬的值抛 TclError。
+        w = min(max(1000, int(w)), max(1000, vw))
+        h = min(max(640, int(h)), max(640, vh))
+        px: int | None = None
+        py: int | None = None
         if x is not None and y is not None:
             try:
                 x, y = int(x), int(y)
-                if -w + 100 < x < sw - 100 and 0 <= y < sh - 80:
-                    self.geometry(f"{w}x{h}+{x}+{y}")
-                    return
-            except (TypeError, ValueError, tk.TclError):
-                pass
-        # 居中。**这一支也必须兜住 TclError**：它是启动路径，抛出去就是
+                # 允许负坐标：副屏在主屏左边/上边时坐标本来就是负的，Windows
+                # 最大化时 Tk 也会报 -8。只要窗口还有足够区域落在虚拟桌面里
+                # 就恢复上次的位置，别把它当成"越界"踢回居中。
+                if (x + w > vx + 100 and x < vx + vw - 100
+                        and y + h > vy + 80 and y < vy + vh - 80):
+                    px, py = x, y
+            except (TypeError, ValueError):
+                px, py = None, None
+        if px is None or py is None:
+            px = max(vx, vx + (vw - w) // 2)
+            py = max(vy, vy + (vh - h) // 3)
+        # 居中/恢复两支都必须兜住 TclError：这是启动路径，抛出去就是
         # `--noconsole` 打包版"双击没反应"（配置里的值再离谱也不能走到这一步）。
         try:
-            self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+            self.geometry(f"{w}x{h}+{px}+{py}")
+            self._normal_geom = (w, h, px, py)
         except tk.TclError as exc:
             log.warning("恢复窗口几何失败（%s），改用默认尺寸", exc)
-            self.geometry(f"1280x820+{max(0, (sw - 1280) // 2)}+{max(0, (sh - 820) // 3)}")
+            try:
+                self.geometry(
+                    f"1280x820+{max(0, (vw - 1280) // 2)}+{max(0, (vh - 820) // 3)}")
+                self._normal_geom = (1280, 820,
+                                     max(0, (vw - 1280) // 2),
+                                     max(0, (vh - 820) // 3))
+            except tk.TclError:
+                pass
+        if self.cfg.window_maximized():
+            # 等窗口真正映射后再最大化；直接 state("zoomed") 在部分 Tk 版本上
+            # 会被后面的 geometry 覆盖回普通窗口。
+            self.after(0, self._apply_zoomed)
+
+    def _apply_zoomed(self) -> None:
+        try:
+            self.state("zoomed")
+        except tk.TclError as exc:
+            log.debug("恢复最大化状态失败：%s", exc)
+
+    def _on_configure(self, event: tk.Event) -> None:
+        """记录**普通状态**下的窗口几何。
+
+        最大化/最小化时 `winfo_x/y/width/height` 是屏幕尺寸或异常值，直接存下来
+        下次就会开成"看着像最大化其实不是"的固定大窗；所以只跟踪 normal 状态，
+        最大化由 `zoomed` 标志单独记，取消最大化后还能回到原来的大小。
+        """
+        if event.widget is not self:
+            return
+        try:
+            if self.state() != "normal":
+                return
+            w, h = self.winfo_width(), self.winfo_height()
+            if w <= 1 or h <= 1:
+                return
+            self._normal_geom = (w, h, self.winfo_x(), self.winfo_y())
+        except (tk.TclError, TypeError, ValueError):
+            pass
 
     def _save_geometry(self) -> None:
         try:
             self.update_idletasks()
+            state = self.state()
+            zoomed = state == "zoomed"
+            geom = self._normal_geom
+            if geom is None or state == "normal":
+                w, h = self.winfo_width(), self.winfo_height()
+                if w > 1 and h > 1:
+                    geom = (w, h, self.winfo_x(), self.winfo_y())
+            if geom is None:
+                w, h, x, y = self.cfg.window_geometry()
+                geom = (w, h, 0 if x is None else x, 0 if y is None else y)
+            w, h, x, y = geom
             self.cfg.set("window", {
-                "w": self.winfo_width(), "h": self.winfo_height(),
-                "x": self.winfo_x(), "y": self.winfo_y(),
+                "w": int(w), "h": int(h), "x": int(x), "y": int(y),
+                "zoomed": bool(zoomed),
             })
             self.cfg.save()
-        except tk.TclError:
+        except (tk.TclError, TypeError, ValueError):
             pass
 
     def _build(self) -> None:
@@ -247,6 +327,16 @@ class WallpaperPickerApp(tk.Tk):
         name = self._current_tab_name()
         text, kind = self._status_by_tab.get(name) or self._default_status(name)
         self._paint_status(text, kind)
+        # 切回设置页时重数一次"待删除低分壁纸"：别的页面里可能刚删过壁纸，
+        # 固定只在启动后 400ms 数一次的话数字会过期。
+        if name == "settings":
+            try:
+                refresh = getattr(getattr(self, "settings_tab", None),
+                                  "_refresh_low_count", None)
+                if callable(refresh):
+                    refresh()
+            except Exception as exc:      # noqa: BLE001 - 只是刷新提示数字
+                log.debug("刷新低分壁纸计数失败：%s", exc)
 
     def set_status(self, text: str, kind: str = "info") -> None:
         self._status_by_tab[self._current_tab_name()] = (text, kind)
@@ -321,6 +411,31 @@ class WallpaperPickerApp(tk.Tk):
             log.warning("新增历史记录失败：%s", exc)
             self.refresh_history()
 
+    def on_keywords_updated(self, info: dict) -> None:
+        """自动维护关键词改了配置后同步界面（搜索框 + 设置页提示）。
+
+        生效池 = 手填的 default_keyword + 自动维护的 learned_keywords。
+        失败只记日志：界面同步不该影响评分结果。
+        """
+        try:
+            from ..service import split_keywords
+            manual = list(info.get("manual") or [])
+            if not manual:
+                manual = split_keywords(self.cfg.get("default_keyword"))
+            auto = list(info.get("auto") or [])
+            merged = manual + [w for w in auto if w.lower() not in
+                               {m.lower() for m in manual}]
+            try:
+                self.search_tab.set_default_keyword(", ".join(merged))
+            except Exception as exc:      # noqa: BLE001
+                log.warning("同步默认关键词到搜索页失败：%s", exc)
+            try:
+                self.settings_tab.refresh_keywords_from_config()
+            except Exception as exc:      # noqa: BLE001
+                log.warning("同步默认关键词到设置页失败：%s", exc)
+        except Exception as exc:      # noqa: BLE001
+            log.warning("同步自动维护关键词失败：%s", exc)
+
     # ================================================================= 打分
     def prompt_rating(self, record: dict) -> None:
         """弹出打分窗，把结果喂给偏好学习。
@@ -351,6 +466,9 @@ class WallpaperPickerApp(tk.Tk):
                 # 两处各写一次的话，改一处忘另一处就会变成"界面里删图、右键菜单里不删"。
                 from ..service import handle_rating_result
                 res = handle_rating_result(record, result, self.cfg)
+                kw_info = res.get("keywords")
+                if kw_info and kw_info.get("changed"):
+                    self.on_keywords_updated(kw_info)
                 if res["discarded"]:
                     self._after_discard(record, res)
                     return
