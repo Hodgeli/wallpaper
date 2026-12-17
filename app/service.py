@@ -5,6 +5,8 @@ import os
 import random
 import re
 import shutil
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -328,6 +330,100 @@ def download_wallpaper(item: dict[str, Any], keyword: str, cfg: Config,
     record["applied"] = bool(apply)
     log.info("下载并处理完成：%s（%s）", dest, "已设为壁纸" if apply else "仅下载")
     return record
+
+
+# --------------------------------------------------------------------- 详情并行获取
+DETAIL_PREFETCH_TIMEOUT = 3.0
+
+
+def _detail_already_known(store: DownloadStore, image_id: str) -> bool:
+    """本地记录里已经有 tags 和作者时，不再为这张图发详情请求。"""
+    iid = str(image_id or "").strip()
+    if not iid:
+        return False
+    try:
+        rec = store.get(iid)
+    except Exception as exc:      # noqa: BLE001 - 读不到就照常取详情
+        log.debug("读取本地记录失败（照常取详情）：%s", exc)
+        return False
+    if not isinstance(rec, dict):
+        return False
+    tags = rec.get("tags")
+    return bool(isinstance(tags, list) and tags) and bool(rec.get("uploader"))
+
+
+class _DetailPrefetch:
+    """后台取详情，与图片下载并行；`finish()` 取回结果。
+
+    「搜索 + 详情」以前是串行的：搜索完固定等 0.6s 节流、再等约 0.3s 网络，
+    然后才开始下载。现在详情线程和下载同时跑，详情延迟被下载时间盖住。
+    本地记录已有 tags/作者时直接跳过（省一次请求和 ~0.9s）。
+    """
+
+    def __init__(self, client: WallhavenClient, item: dict[str, Any],
+                 store: DownloadStore, on_stage: ProgressCb | None) -> None:
+        self._iid = str(item.get("id") or "").strip()
+        self._result: dict[str, Any] = {}
+        self._thread: threading.Thread | None = None
+        if not self._iid or _detail_already_known(store, self._iid):
+            return
+
+        def _run() -> None:
+            try:
+                self._result = fetch_detail_fields(client, item, on_stage)
+            except Exception as exc:      # noqa: BLE001 - 详情失败不能连累换壁纸
+                log.warning("并行获取 %s 的详情失败：%s", self._iid, exc)
+
+        thread = threading.Thread(target=_run, name=f"detail-{self._iid}", daemon=True)
+        self._thread = thread
+        thread.start()
+
+    def finish(self, timeout: float = DETAIL_PREFETCH_TIMEOUT) -> dict[str, Any]:
+        if self._thread is not None:
+            self._thread.join(timeout)
+            if self._thread.is_alive():
+                log.warning("获取 %s 的详情超时（%.1fs），本次没有标签/作者",
+                            self._iid, timeout)
+                return {}
+        return dict(self._result)
+
+
+def _merge_detail_after_download(record: dict[str, Any],
+                                 extra: dict[str, Any],
+                                 store: DownloadStore) -> dict[str, Any]:
+    """下载完成后把并行的详情结果补进记录和返回值（不重复 upsert/use_count）。"""
+    if not extra:
+        return record
+    record.update(extra)
+    iid = str(record.get("id") or "").strip()
+    if iid:
+        try:
+            store.update_fields(iid, extra, save=True)
+        except Exception as exc:      # noqa: BLE001 - 记录补齐失败不影响壁纸
+            log.warning("把详情字段补进下载记录失败：%s", exc)
+    return record
+
+
+def download_wallpaper_with_detail(
+    item: dict[str, Any], keyword: str, cfg: Config,
+    downloader: Downloader, store: DownloadStore, client: WallhavenClient, *,
+    apply: bool = True,
+    on_progress: BytesCb | None = None,
+    on_stage: ProgressCb | None = None,
+) -> dict[str, Any]:
+    """下载壁纸 + 并行取详情（随机换壁纸 / 搜索页手动应用 / 批量下载共用）。"""
+    t0 = time.perf_counter()
+    prefetch = _DetailPrefetch(client, item, store, on_stage)
+    record = download_wallpaper(
+        item, keyword, cfg, downloader, store, apply=apply,
+        on_progress=on_progress, on_stage=on_stage)
+    t_download = time.perf_counter()
+    extra = prefetch.finish()
+    t_all = time.perf_counter()
+    log.info("下载+详情完成：%s（下载 %.2fs，等详情 %.2fs，合计 %.2fs）",
+             record.get("filename") or record.get("id"),
+             t_download - t0, t_all - t_download, t_all - t0)
+    return _merge_detail_after_download(record, extra, store)
 
 
 # --------------------------------------------------------------------- 设为桌面 / 回退
@@ -831,13 +927,12 @@ def random_wallpaper(cfg: Config | None = None, *,
             last_error = NoResult(f"关键词「{keyword}」没有搜到结果")
             continue
 
-        # 补一次详情请求拿 tags / 作者。这两个搜索接口都不返回。
-        # 只对最终选中的这一张请求——对 24 张候选都请求会直接打爆限流。
-        extra = fetch_detail_fields(client, item, on_stage)
-
+        # 详情与下载并行（tags / 作者只有详情接口有；只对最终选中的这一张请求，
+        # 本地记录已齐全时直接跳过）。详见 `download_wallpaper_with_detail`。
         try:
-            return download_wallpaper(item, keyword, cfg, downloader, store,
-                                      apply=apply, extra=extra, on_stage=on_stage)
+            return download_wallpaper_with_detail(
+                item, keyword, cfg, downloader, store, client,
+                apply=apply, on_stage=on_stage)
         except WallpaperError as exc:
             last_error = exc
             log.warning("下载失败，换一张重试：%s", exc)
@@ -951,10 +1046,10 @@ def _try_explore(cfg: Config, client: WallhavenClient, downloader: Downloader,
             on_stage(f"「{pair[0]} × {pair[1]}」没搜到图，改走普通通道")
         return None
 
-    extra = fetch_detail_fields(client, item, on_stage)
     try:
-        record = download_wallpaper(item, query, cfg, downloader, store,
-                                    apply=apply, extra=extra, on_stage=on_stage)
+        record = download_wallpaper_with_detail(
+            item, query, cfg, downloader, store, client,
+            apply=apply, on_stage=on_stage)
     except WallpaperError as exc:
         log.warning("探索通道下载失败，改走普通通道：%s", exc)
         return None

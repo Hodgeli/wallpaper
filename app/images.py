@@ -33,6 +33,42 @@ log = get_logger("images")
 # 早就作为死代码删掉了（历史第 7 条），常量却留到现在。2026-09-24 一并删除：
 # **没有调用方就不留代码**，常量也一样。
 THUMB_WORKERS = 6
+
+
+class _ThumbPool:
+    """进程级缩略图线程池：复用线程 = 复用 Downloader 的 thread-local Session。
+
+    以前每批缩略图都新建/销毁 `ThreadPoolExecutor`，线程里的 `Session` 跟着消失，
+    翻页时每个线程都要重新做一次 DNS + TLS 握手。现在线程常驻，连接可以复用；
+    `workers_thumb` 配置变了且当前没有批次在跑时会按新并发数重建。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pool: ThreadPoolExecutor | None = None
+        self._size = 0
+        self._active = 0
+
+    def get(self, workers: int) -> ThreadPoolExecutor:
+        workers = max(1, int(workers))
+        with self._lock:
+            if self._pool is None or (workers != self._size and self._active == 0):
+                old = self._pool
+                self._pool = ThreadPoolExecutor(
+                    max_workers=workers, thread_name_prefix="thumb")
+                self._size = workers
+                self._active = 0
+                if old is not None:
+                    old.shutdown(wait=False)
+            self._active += 1
+            return self._pool
+
+    def release(self) -> None:
+        with self._lock:
+            self._active = max(0, self._active - 1)
+
+
+_THUMB_POOL = _ThumbPool()
 CHUNK = 64 * 1024
 EVICT_TARGET_RATIO = 0.9  # 清理到上限的 90%
 
@@ -366,8 +402,8 @@ def fetch_thumbs(
             _deliver(iid, path, decode, on_done)
         return
 
-    with ThreadPoolExecutor(max_workers=max(1, workers),
-                            thread_name_prefix="thumb") as pool:
+    pool = _THUMB_POOL.get(max(1, workers))
+    try:
         futures = {
             pool.submit(_fetch_one_thumb, downloader, iid, url, path): iid
             for iid, url, path in todo
@@ -384,6 +420,8 @@ def fetch_thumbs(
                 on_done(iid, None, exc)
             else:
                 _deliver(iid, path, decode, on_done)
+    finally:
+        _THUMB_POOL.release()
 
 
 def _cached_ok(path: Path) -> bool:

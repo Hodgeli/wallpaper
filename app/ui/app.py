@@ -35,8 +35,10 @@ ICON_CANDIDATES = [
 
 class WallpaperPickerApp(tk.Tk):
     def __init__(self, cfg: Config | None = None) -> None:
+        t0 = time.perf_counter()
         dpi_mode = enable_dpi_awareness()
         super().__init__()
+        t_tk = time.perf_counter()
 
         self.cfg = cfg or get_config()
         # 主题在窗口构造前就要定下来：ttk 样式是全局的，运行时换不了
@@ -50,6 +52,7 @@ class WallpaperPickerApp(tk.Tk):
         self._restore_geometry()
         self.bind("<Configure>", self._on_configure, add="+")
         self._set_icon()
+        t_geo = time.perf_counter()
 
         self.client = WallhavenClient(self.cfg)
         self.downloader = Downloader(self.cfg)
@@ -60,12 +63,17 @@ class WallpaperPickerApp(tk.Tk):
         self._status_by_tab: dict[str, tuple[str, str]] = {}
 
         self._build()
+        t_build = time.perf_counter()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.set_status("就绪")
         # 给老记录补一次详情字段（标签/作者/浏览数/分辨率）。延后一点启动，
         # 免得跟窗口首帧渲染抢资源；失败也只是历史页少显示几列，不影响使用。
         # job id 要留着——1.2 秒内关窗的话得能把它取消掉（见 _on_close）。
         self._backfill_job: str | None = self.after(1200, self._start_backfill)
+        # 启动耗时埋点（毫秒）：Tk 初始化 / 窗口几何 / 界面构建，方便定位回归
+        log.info("启动耗时：Tk %.0fms · 几何 %.0fms · 界面 %.0fms · 合计 %.0fms",
+                 (t_tk - t0) * 1000, (t_geo - t_tk) * 1000,
+                 (t_build - t_geo) * 1000, (time.perf_counter() - t0) * 1000)
 
     # ================================================================= 初始化
     def _apply_scaling(self) -> None:
@@ -202,9 +210,16 @@ class WallpaperPickerApp(tk.Tk):
         self.notebook = ttk.Notebook(self)
         self.notebook.grid(row=0, column=0, sticky="nsew", padx=8, pady=(8, 0))
 
+        t_tabs = time.perf_counter()
         self.search_tab = SearchTab(self.notebook, self)
+        t_s = time.perf_counter()
         self.history_tab = HistoryTab(self.notebook, self)
+        t_h = time.perf_counter()
         self.settings_tab = SettingsTab(self.notebook, self)
+        t_set = time.perf_counter()
+        log.info("界面构建：搜索 %.0fms · 历史 %.0fms · 设置 %.0fms",
+                 (t_s - t_tabs) * 1000, (t_h - t_s) * 1000,
+                 (t_set - t_h) * 1000)
 
         self._tabs = {"search": self.search_tab, "history": self.history_tab,
                       "settings": self.settings_tab}

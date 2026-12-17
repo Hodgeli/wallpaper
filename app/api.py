@@ -1,6 +1,7 @@
 """wallhaven API 客户端：错误分类、指数退避重试、限流保护、代理自动探测。"""
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -187,7 +188,15 @@ class WallhavenClient:
             "Referer": "https://wallhaven.cc/",
         })
         self._last_request_at = 0.0
-        self._min_interval = 0.6               # 本地限流：最快 0.6s 一次，远低于 45 次/分钟
+        self._min_interval = 0.6               # 本地限流：平均最快 0.6s 一次，远低于 45 次/分钟
+        # 令牌桶：允许短突发 2 个请求（「搜索 + 取详情」本来就是一前一后），
+        # 之后按 0.6s/个补充。以前固定 sleep 0.6s 会把这两步之间白等 0.6s。
+        self._burst = 2.0
+        self._tokens = self._burst
+        self._last_refill_at = time.monotonic()
+        self._throttle_lock = threading.Lock()
+        # requests.Session 不保证线程安全：并行取详情时用它把 session.get 串起来。
+        self._session_lock = threading.Lock()
 
     # -------------------------------------------------------------- 对外
     def search(
@@ -277,9 +286,25 @@ class WallhavenClient:
 
     # -------------------------------------------------------------- 内部
     def _throttle(self) -> None:
-        gap = time.monotonic() - self._last_request_at
-        if gap < self._min_interval:
-            time.sleep(self._min_interval - gap)
+        """令牌桶限流：容量 2（允许「搜索 + 详情」连续发出），0.6s 补 1 个。
+
+        等待在锁外 sleep：锁内只做"预扣令牌"（允许负数表示排队），这样突发
+        的两个请求能立刻发出，后续请求各自算出该等多久，不会把锁睡死。
+        """
+        with self._throttle_lock:
+            now = time.monotonic()
+            elapsed = max(0.0, now - self._last_refill_at)
+            self._tokens = min(self._burst,
+                               self._tokens + elapsed / self._min_interval)
+            self._last_refill_at = now
+            self._tokens -= 1.0
+            wait = max(0.0, -self._tokens * self._min_interval)
+            if wait <= 0:
+                self._last_request_at = now
+        if wait > 0:
+            time.sleep(wait)
+            with self._throttle_lock:
+                self._last_request_at = time.monotonic()
 
     def _get_json(self, params: dict[str, Any], url: str = API_BASE,
                   on_wait: Callable[[float, str], None] | None = None) -> dict[str, Any]:
@@ -301,9 +326,10 @@ class WallhavenClient:
 
             self._throttle()
             try:
-                resp = self.session.get(
-                    url, params=params, timeout=REQUEST_TIMEOUT, proxies=proxies,
-                )
+                with self._session_lock:
+                    resp = self.session.get(
+                        url, params=params, timeout=REQUEST_TIMEOUT, proxies=proxies,
+                    )
                 self._last_request_at = time.monotonic()
             except requests.exceptions.ProxyError as exc:
                 raise NetworkUnreachable(

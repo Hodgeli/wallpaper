@@ -15,7 +15,7 @@ APP_NAME = "WallpaperPicker"
 # 所以日志直接走标准库，logger 名字和 logsetup 的命名规则保持一致（能继承配置）。
 _log = logging.getLogger(f"{APP_NAME}.config")
 APP_DIR_NAME = "auto_wallpaper"
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.6.3"
 
 # 低分线（2026-12-10）。打到这个分数及以下的壁纸会被判为"不要了"：
 # 打分当场就回退桌面 + 把这张移入回收站，历史遗留的靠设置页「清理低分壁纸」批量清。

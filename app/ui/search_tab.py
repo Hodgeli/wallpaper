@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import random
+import threading
 import time
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from tkinter import messagebox, ttk
 from typing import Any
 
@@ -24,8 +26,7 @@ from ..logsetup import get_logger
 from ..naming import primary_keyword
 from ..prefs import apply_rating
 from ..service import (
-    download_wallpaper,
-    fetch_detail_fields,
+    download_wallpaper_with_detail,
     random_wallpaper,
     rollback_wallpaper,
     split_keywords,
@@ -893,13 +894,10 @@ class SearchTab(ttk.Frame):
         stage = lambda text: self.ui.post("stage", text)      # noqa: E731
 
         def _job() -> dict:
-            # 顺手拉一次详情：标签和作者只有详情接口有，不拉的话历史页那两列
-            # 对"手动挑的图"永远是空的。这次请求本来就发生在"已经在下几 MB"
-            # 的动作里，0.31s 感知不到。
-            extra = fetch_detail_fields(self.client, item, stage)
-            return download_wallpaper(
-                item, keyword, self.cfg, self.downloader, self.store, apply=True,
-                extra=extra,
+            # 详情与下载并行（本地记录已齐全时直接跳过，不再发详情请求）
+            return download_wallpaper_with_detail(
+                item, keyword, self.cfg, self.downloader, self.store, self.client,
+                apply=True,
                 on_progress=lambda done, total: self.ui.post("bytes", done, total),
                 on_stage=stage,
             )
@@ -916,10 +914,9 @@ class SearchTab(ttk.Frame):
         stage = lambda text: self.ui.post("stage", text)      # noqa: E731
 
         def _job() -> dict:
-            extra = fetch_detail_fields(self.client, item, stage)
-            return download_wallpaper(
-                item, keyword, self.cfg, self.downloader, self.store, apply=False,
-                extra=extra,
+            return download_wallpaper_with_detail(
+                item, keyword, self.cfg, self.downloader, self.store, self.client,
+                apply=False,
                 on_progress=lambda done, total: self.ui.post("bytes", done, total),
                 on_stage=stage,
             )
@@ -1085,8 +1082,10 @@ class SearchTab(ttk.Frame):
     def download_selected(self) -> None:
         """批量「仅下载」选中的图（backlog #21）。
 
-        **串行跑**：wallhaven 有限流（45 次/分钟），并发只会更快撞上 429——
-        和历史页的批量重新下载是同一套取舍。跑起来之后再点一次按钮就是「停止」。
+        流水线化（2026-12-16）：最多 2 张同时下载（CDN 并发），每张的详情请求
+        与该张下载并行；API 请求仍受 `WallhavenClient` 令牌桶限流（平均 0.6s/次），
+        不会因为并发而突破 45 次/分钟。跑起来之后再点一次按钮就是「停止」，
+        已排队的任务会立刻跳过，正在下的那张下完即停。
 
         为什么批量只做「仅下载」不做「设为壁纸」：一次换一张桌面，批量设壁纸
         的语义是"最后一张赢"，没有意义。
@@ -1110,23 +1109,39 @@ class SearchTab(ttk.Frame):
         def _job() -> dict:
             done = 0
             failed: list[tuple[str, str]] = []
-            for idx, item in enumerate(items, 1):
+            lock = threading.Lock()
+            started = 0
+
+            def _one(item: dict) -> None:
+                nonlocal done, started
                 if self._batch_stop:
-                    break
-                self.ui.post("stage", f"正在批量下载 {idx}/{total} …")
+                    return
                 iid = str(item.get("id") or "")
+                with lock:
+                    started += 1
+                    cur = started
+                self.ui.post("stage", f"正在批量下载 {cur}/{total} …")
                 try:
-                    # 详情是尽力而为的（拿不到就没有 tags / 作者），不阻断这一张
-                    extra = fetch_detail_fields(self.client, item, None)
-                    rec = download_wallpaper(item, keyword, self.cfg,
-                                             self.downloader, self.store,
-                                             apply=False, extra=extra)
+                    rec = download_wallpaper_with_detail(
+                        item, keyword, self.cfg, self.downloader, self.store,
+                        self.client, apply=False)
                 except Exception as exc:      # noqa: BLE001 - 单条失败不中断整批
-                    failed.append((iid, str(exc)))
+                    with lock:
+                        failed.append((iid, str(exc)))
                     log.warning("批量下载 %s 失败：%s", iid, exc)
-                    continue
-                done += 1
+                    return
+                with lock:
+                    done += 1
                 self.ui.post("batch_item_ok", rec)
+
+            # 2 路并发：CDN 下载可以并行；详情走令牌桶，不会突破 API 限流
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="batchdl") as pool:
+                futures = [pool.submit(_one, it) for it in items]
+                for fut in as_completed(futures):
+                    try:
+                        fut.result()
+                    except Exception as exc:      # noqa: BLE001 - 理论上不会到这里
+                        log.warning("批量下载任务异常：%s", exc)
             return {"done": done, "failed": failed,
                     "stopped": self._batch_stop, "total": total}
 
