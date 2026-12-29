@@ -65,8 +65,23 @@ ROOT=$(cygpath -m "$PWD")                                  # Git Bash 下必须�
   --version-file "$ROOT/build/version_info.txt" \
   --add-data "$ROOT/app/assets/icon.ico;app/assets" \
   --collect-data certifi \
+  --optimize 2 \
+  --exclude-module PIL._avif \
+  --exclude-module PIL._imagingcms \
+  --exclude-module setuptools \
+  --exclude-module pkg_resources \
+  --exclude-module packaging \
+  --exclude-module pydoc \
+  --exclude-module pydoc_data \
+  --exclude-module doctest \
+  --exclude-module unittest \
+  --exclude-module xml \
+  --exclude-module xmlrpc \
+  --exclude-module lib2to3 \
+  --exclude-module distutils \
+  --exclude-module test \
   --distpath dist --workpath build --specpath build \
-  --collect-submodules PIL run.py
+  run.py
 
 .venv/Scripts/python.exe app/tools/smoke_test.py            # 启动 exe、确认窗口出来了、日志无 ERROR
 ```
@@ -76,6 +91,7 @@ ROOT=$(cygpath -m "$PWD")                                  # Git Bash 下必须�
 - `--icon` 和 `--add-data` 都要**绝对路径**。加了 `--specpath` 之后相对路径以 spec 目录为基准解析。
 - Git Bash 里 `$PWD` 是 `/d/...` 这种 MSYS 形式，直接拼会被拼成 `\d\...`，要用 `cygpath -m` 转。
 - 必须带 `--collect-data certifi`，否则程序一联网就抛 `Could not find a suitable TLS CA certificate bundle`。
+- **不要用 `--collect-submodules PIL`**：它会把 PIL 全部插件和依赖都打进去（`_avif.pyd` 一个就 7.7MB，还连带拉入 setuptools/packaging），exe 从 14MB 涨到 22MB。PyInstaller 自带的 `hook-PIL.Image` 已经会收集所有 ImagePlugin，解码不受影响；上面的 exclude 列表是精简后的定稿（21.9MB → 14.1MB）。**注意不能排除 `PIL._imagingft`**：缩略图底部文字条用 `ImageFont` 画中文，缺了它中文会编码报错、缩略图全灰。
 - 换图标改的是 `app/assets/icon-source.png`（源图），不是 `icon.ico`。
 
 ## 桌面右键菜单

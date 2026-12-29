@@ -329,27 +329,40 @@ class Downloader:
 
 # --------------------------------------------------------------------- 缩略图缓存
 def thumb_cache_path(image_id: str) -> Path:
-    return THUMB_CACHE_DIR / f"{image_id}.jpg"
+    # `.orig` 版本后缀：wallhaven 的 `thumbs.large` 是 16:9 裁剪图（432x243），
+    # 竖屏/超宽会只显示中间一块；改用 `thumbs.original`（保持原始比例，最长边 300）。
+    # 换后缀是为了让旧缓存（裁剪版）自然失效、不污染新逻辑。
+    return THUMB_CACHE_DIR / f"{image_id}.orig.jpg"
 
 
 def _deliver(iid: str, path: Path, decode: Callable[[Path], Any] | None,
-             on_done: Callable[..., None]) -> None:
-    """把一张缩略图交给回调。有 decode 就先在工作线程里解码/缩放。
+             on_done: Callable[..., None], *,
+             item: dict[str, Any] | None = None,
+             decode_item: Callable[[dict[str, Any], Path], Any] | None = None) -> None:
+    """把一张缩略图交给回调。有 decode / decode_item 就先在工作线程里解码/缩放。
+
+    `decode_item(item, path)` 给需要按每张图的目标尺寸渲染的调用方（搜索页的
+    等高行网格）；老的 `decode(path)` 保留给历史页和测试。
 
     解码失败时**把缓存文件删掉**。缓存命中判定只看"文件存在且非空"，
     所以一张坏图（历史上被 200 的 HTML 维护页污染过、或者磁盘写坏了）如果留在
     原地，之后每次翻到这页都会命中它、每次解码失败——用户看到的是一个永远空着的
     格子，重启程序也不好。删掉它，下次自然会重新下载。
     """
-    if decode is None:
-        on_done(iid, path, None)
-        return
     try:
-        on_done(iid, decode(path), None)
+        if decode_item is not None and item is not None:
+            result = decode_item(item, path)
+        elif decode is not None:
+            result = decode(path)
+        else:
+            on_done(iid, path, None)
+            return
     except Exception as exc:  # noqa: BLE001 - 单张解码失败不该拖垮整批
         log.warning("缩略图解码失败 %s（已丢弃缓存文件，下次会重下）：%s", iid, exc)
         _safe_unlink(path)
         on_done(iid, None, exc)
+        return
+    on_done(iid, result, None)
 
 
 def fetch_thumbs(
@@ -358,6 +371,7 @@ def fetch_thumbs(
     on_done: Callable[..., None],
     workers: int | None = None,
     decode: Callable[[Path], Any] | None = None,
+    decode_item: Callable[[dict[str, Any], Path], Any] | None = None,
 ) -> None:
     """并发下载一批缩略图，每张完成就回调一次。
 
@@ -378,8 +392,8 @@ def fetch_thumbs(
         # 每次现取配置：设置页改完并发数不该要求重启（backlog #19）。
         workers = as_int(get_config().get("workers_thumb"), THUMB_WORKERS)
     ensure_dirs()
-    cached: list[tuple[str, Path]] = []
-    todo: list[tuple[str, str, Path]] = []
+    cached: list[tuple[str, Path, dict[str, Any]]] = []
+    todo: list[tuple[str, str, Path, dict[str, Any]]] = []
     for it in items:
         iid = str(it.get("id") or "")
         if not iid:
@@ -389,28 +403,33 @@ def fetch_thumbs(
         # 这个判据在两个地方各写一遍，只有一处接了 `OSError`（`is_file()` 通过之后
         # 文件仍可能被并发的 `evict_cache` 清掉，那时 `stat()` 会抛）。
         if _cached_ok(path):
-            cached.append((iid, path))
+            cached.append((iid, path, it))
             continue
-        url = ((it.get("thumbs") or {}).get("large")
-               or (it.get("thumbs") or {}).get("small") or "")
+        # 优先 `thumbs.original`：它保持原始宽高比（最长边 300），而 large/small
+        # 是 16:9 裁剪图——竖屏/超宽壁纸会只剩中间一块，网格里就不是完整图片了。
+        thumbs = it.get("thumbs") or {}
+        url = (thumbs.get("original") or thumbs.get("large")
+               or thumbs.get("small") or "")
         if not url:
             continue
-        todo.append((iid, url, path))
+        todo.append((iid, url, path, it))
 
     if not todo:
-        for iid, path in cached:
-            _deliver(iid, path, decode, on_done)
+        for iid, path, it in cached:
+            _deliver(iid, path, decode, on_done, item=it, decode_item=decode_item)
         return
 
     pool = _THUMB_POOL.get(max(1, workers))
     try:
         futures = {
             pool.submit(_fetch_one_thumb, downloader, iid, url, path): iid
-            for iid, url, path in todo
+            for iid, url, path, _it in todo
         }
+        item_by_id = {iid: it for iid, _url, _path, it in todo}
+        item_by_id.update({iid: it for iid, _path, it in cached})
         # 下载已经跑起来了，这时候再解码命中的缓存，两边并行
-        for iid, path in cached:
-            _deliver(iid, path, decode, on_done)
+        for iid, path, it in cached:
+            _deliver(iid, path, decode, on_done, item=it, decode_item=decode_item)
         for fut in as_completed(futures):
             iid = futures[fut]
             try:
@@ -419,7 +438,8 @@ def fetch_thumbs(
                 log.warning("缩略图 %s 下载失败：%s", iid, exc)
                 on_done(iid, None, exc)
             else:
-                _deliver(iid, path, decode, on_done)
+                _deliver(iid, path, decode, on_done,
+                         item=item_by_id.get(iid), decode_item=decode_item)
     finally:
         _THUMB_POOL.release()
 

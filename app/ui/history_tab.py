@@ -71,6 +71,7 @@ THUMB_COL_MIN = THUMB_W + 40            # 104：再窄 depth 1 的图就会撞�
 # 而且漏了不报错，只是数据错列（"作者"格里显示点赞数）。
 COLUMNS: tuple[tuple[str, str, int, int, str, bool], ...] = (
     ("time",       "设置时间", 150, 140, "center", False),
+    ("rating",     "评分",      60,  52, "center", False),
     ("keyword",    "关键词",   170, 110, "w",      False),
     ("resolution", "分辨率",   100,  80, "w",      False),
     ("size",       "大小",      90,  70, "e",      False),
@@ -124,10 +125,22 @@ def _pixels(raw: Any) -> int | None:
     return int(width) * int(height)
 
 
+def _rating_total(rec: dict) -> float | None:
+    """记录附带的 `_rating`（见 `HistoryTab.refresh`）里的总分。没有就 None。"""
+    row = rec.get("_rating")
+    if not isinstance(row, dict):
+        return None
+    try:
+        return float(row.get("total"))
+    except (TypeError, ValueError):
+        return None
+
+
 # 排序列 -> 取值函数。返回 None 表示"这条没这个字段"，排序时沉底（且不随方向翻转）。
 SORT_VALUE: dict[str, Callable[[dict], Any]] = {
     # added_at 是 ISO 字符串，字典序就是时间序
     "time": lambda r: str(r.get("added_at") or "") or None,
+    "rating": lambda r: _rating_total(r),
     "keyword": lambda r: str(r.get("keyword") or "").casefold() or None,
     "resolution": lambda r: _pixels(r.get("resolution")),
     # 按字节数排，不是按 "12.34 MB" 这个字符串
@@ -228,8 +241,20 @@ def _cell_filename(rec: dict, exists: bool) -> str:
     return ("[已丢失] " if not exists else "") + name
 
 
+def _cell_rating(rec: dict, _exists: bool) -> str:
+    """评分列：`8` / `10 ★`；没有真实评分显示占位符。"""
+    total = _rating_total(rec)
+    if total is None:
+        return DASH
+    text = f"{total:g}"
+    if total >= 10.0:
+        text += " ★"
+    return text
+
+
 CELL_FMT: dict[str, CellFn] = {
     "time": _cell_time,
+    "rating": _cell_rating,
     "keyword": lambda r, e: str(r.get("keyword") or "").strip() or DASH,
     "resolution": lambda r, e: str(r.get("resolution") or "").strip() or DASH,
     "size": _cell_size,
@@ -305,6 +330,8 @@ class HistoryTab(ttk.Frame):
         self._redownload_failed: list[tuple[str, str]] = []
 
         self._preview_token = 0
+        # 评分明细缓存：image_id -> {total, rated_at, favorite}（见 `_load_ratings`）
+        self._ratings: dict[str, dict] = {}
 
         self._build()
         self.ui.on("hist_thumb", self._on_thumb)
@@ -371,6 +398,9 @@ class HistoryTab(ttk.Frame):
         self.btn_apply = ttk.Button(bar, text="设为桌面壁纸", style="Accent.TButton",
                                     command=self.apply_selected, state="disabled")
         self.btn_apply.pack(side="left")
+        self.btn_rate = ttk.Button(bar, text="重新打分", command=self.rerate_selected,
+                                   state="disabled")
+        self.btn_rate.pack(side="left", padx=(8, 0))
         self.btn_open = ttk.Button(bar, text="在资源管理器中打开", command=self.open_selected,
                                    state="disabled")
         self.btn_open.pack(side="left", padx=8)
@@ -746,11 +776,24 @@ class HistoryTab(ttk.Frame):
         self.cfg.set_history_view(sort_by=self._sort_by, sort_desc=self._sort_desc)
 
     # ================================================================= 数据
+    def _load_ratings(self) -> dict[str, dict]:
+        """读一遍评分明细（每张图最近一条真实评分）。失败返回空表，不影响表格。"""
+        try:
+            from ..prefs import get_prefs
+            return get_prefs().latest_ratings()
+        except Exception as exc:      # noqa: BLE001 - 评分列读不到只是少一列信息
+            log.warning("读取评分明细失败：%s", exc)
+            return {}
+
     def refresh(self) -> None:
         keep = {str(i) for i in self.tree.selection()}
         self.tree.delete(*self.tree.get_children())
         self._rows.clear()
+        self._ratings = self._load_ratings()
         records = self._filtered_records()
+        # 排序/插入前先把评分挂到记录副本上（`SORT_VALUE["rating"]` 读 `_rating`）
+        records = [dict(rec, _rating=self._ratings.get(str(rec.get("id") or "")))
+                   for rec in records]
 
         if self._grouped:
             self._fill_grouped(records)
@@ -809,13 +852,16 @@ class HistoryTab(ttk.Frame):
     def _insert_record(self, parent: str, rec: dict,
                        index: str | int = "end") -> None:
         iid = str(rec.get("id") or "")
-        exists = Path(str(rec.get("path") or "")).is_file()
+        # 副本挂上评分（不写回 downloaded.json），供评分列和排序读取
+        row = dict(rec)
+        row["_rating"] = self._ratings.get(iid)
+        exists = Path(str(row.get("path") or "")).is_file()
         self.tree.insert(
             parent, index, iid=iid, text="",
-            values=row_values(rec, exists=exists),
+            values=row_values(row, exists=exists),
             tags=() if exists else ("missing",),
         )
-        self._rows[iid] = rec
+        self._rows[iid] = row
 
     def add_record(self, rec: dict) -> None:
         """只把这一条记录放进表格，不重建整张表。
@@ -1044,6 +1090,7 @@ class HistoryTab(ttk.Frame):
             self.btn_redownload.configure(state="normal", text="停止重新下载")
             self.btn_delete.configure(state="disabled", text=DELETE_LABEL)
             self.btn_apply.configure(state="disabled")
+            self.btn_rate.configure(state="disabled")
             self.btn_open.configure(state="disabled")
             return
 
@@ -1052,7 +1099,7 @@ class HistoryTab(ttk.Frame):
         single = count == 1
 
         # 单条动作：多选时语义不明确（选中 5 条，「设为壁纸」是设哪一张？），直接禁用
-        for btn in (self.btn_apply, self.btn_open):
+        for btn in (self.btn_apply, self.btn_rate, self.btn_open):
             btn.configure(state="normal" if single else "disabled")
 
         # 批量动作：文案带上数量，让"这一下会影响几条"是看得见的
@@ -1214,6 +1261,56 @@ class HistoryTab(ttk.Frame):
         # 那会影响 `--random` 那条"真的换了新桌面就该打分"的路，两回事。
         # 之所以显式写一条，是因为 `rec` 是历史记录（不是下载返回值），里面
         # 没有 `applied` 键——将来若有人补上这个键，这里就会开始误弹。
+
+    # ------------------------------------------------------------ 重新打分
+    def rerate_selected(self) -> None:
+        """给选中的那张已下载壁纸重新打分（只更新偏好，不删文件/不回退桌面）。"""
+        rec = self._selected_record()
+        if not rec:
+            return
+        if not self.cfg.get("pref_enabled", True):
+            self.app.set_status("偏好学习已关闭，无法打分", "muted")
+            return
+        from .rating import has_open_dialog, prompt_rerate
+        if has_open_dialog():
+            self.app.set_status("已有打分窗开着，请先处理它", "muted")
+            return
+        iid = str(rec.get("id") or "")
+        # 去掉表格内部附加的 `_rating`，别把展示字段带进偏好层
+        clean = {k: v for k, v in rec.items() if k != "_rating"}
+        current = self._ratings.get(iid)
+        initial = current.get("total") if isinstance(current, dict) else None
+        old_total = initial
+
+        def _submitted(result: dict) -> None:
+            if (not isinstance(result, dict) or result.get("cancelled")
+                    or result.get("skipped")):
+                return
+            from ..service import rerate_wallpaper
+            if not rerate_wallpaper(clean, result, self.cfg):
+                self.app.set_status("更新评分失败（详情见日志）", "warn")
+                return
+            self._ratings = self._load_ratings()
+            try:
+                if self.tree.exists(iid):
+                    row = dict(clean)
+                    row["_rating"] = self._ratings.get(iid)
+                    self._rows[iid] = row
+                    exists = Path(str(row.get("path") or "")).is_file()
+                    self.tree.item(iid, values=row_values(row, exists=exists))
+            except tk.TclError:
+                pass
+            try:
+                new_s = f"{float(result.get('total')):g}"
+            except (TypeError, ValueError):
+                new_s = "?"
+            old_s = f"{float(old_total):g}" if old_total is not None else "—"
+            self.app.set_status(f"已更新评分：{old_s} → {new_s} 分", "ok")
+
+        dlg = prompt_rerate(self, clean, self.cfg, initial_total=initial,
+                            on_submit=_submitted)
+        if dlg is None:
+            self.app.set_status("无法打开重新打分窗口（详情见日志）", "warn")
 
     def open_selected(self) -> None:
         rec = self._selected_record()

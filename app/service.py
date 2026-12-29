@@ -1,6 +1,7 @@
 """业务服务层：下载壁纸、设为桌面、随机换一张。GUI 与 --random 共用。"""
 from __future__ import annotations
 
+import math
 import os
 import random
 import re
@@ -24,9 +25,13 @@ from .api import (
 from .config import (
     FALLBACK_KEYWORDS,
     LOW_SCORE_MAX,
+    RATIO_LANDSCAPE,
+    RATIO_PORTRAIT,
+    RESOLUTION_MODE_DEFAULT,
     Config,
     as_int,
     get_config,
+    ratio_orientation,
 )
 from .images import Downloader, cleanup_empty_dirs
 from .logsetup import get_logger
@@ -37,6 +42,7 @@ from .winwall import (
     auto_resolution_text,
     get_current_wallpaper,
     move_to_recycle_bin,
+    resolve_ratio_value,
     set_wallpaper,
 )
 
@@ -70,11 +76,28 @@ UPSTREAM_DOWN_KINDS = frozenset({
 
 
 # --------------------------------------------------------------------- 工具
-def resolve_atleast(cfg: Config) -> str | None:
-    """把配置里的分辨率设置翻译成 API 的 atleast 参数。"""
-    value = (cfg.get("resolution") or "auto").strip()
-    if not value or value == "auto":
-        return auto_resolution_text()
+def resolve_resolution(cfg: Config, ratios: Any = None) -> tuple[str, str]:
+    """把配置里的分辨率设置解析成 `(mode, value)`。
+
+    `mode` 是 `atleast` / `exact`，`value` 是 `WxH`（不限制时为空串）。
+    `resolution="auto"` 时按比例方向算目标显示器分辨率（横屏/竖屏分别算）。
+    """
+    mode = str(cfg.get("resolution_mode") or RESOLUTION_MODE_DEFAULT).strip().lower()
+    if mode not in ("atleast", "exact"):
+        mode = "atleast"
+    raw = str(cfg.get("resolution") or "auto").strip()
+    if not raw or raw == "auto":
+        ratio_csv = resolve_ratio_value(
+            ratios if ratios is not None else cfg.get("ratio"))
+        value = auto_resolution_text(ratio_orientation(ratio_csv))
+    else:
+        value = raw
+    return mode, value
+
+
+def resolve_atleast(cfg: Config) -> str:
+    """兼容旧调用：返回当前配置解析出的分辨率值（`atleast` 或精确值）。"""
+    _mode, value = resolve_resolution(cfg)
     return value
 
 
@@ -153,15 +176,17 @@ def pick_keyword(cfg: Config, prefs: PrefsLike | None = None,
 
 # --------------------------------------------------------------------- 搜索
 def search(client: WallhavenClient, keyword: str, page: int, *,
-           atleast: str | None = None, ratios: str | None = None,
+           atleast: str | None = None, resolutions: str | None = None,
+           ratios: str | None = None,
            sorting: str | None = None, color: str | None = None,
            seed: str | None = None, on_wait: Callable[[float, str], None] | None = None,
            ) -> dict[str, Any]:
-    """一次搜索。atleast/ratios 传 None 表示用配置里的值。"""
+    """一次搜索。atleast/resolutions/ratios 传 None 表示用配置里的值。"""
     return client.search(
         keyword=keyword,
         page=page,
         atleast=atleast,
+        resolutions=resolutions,
         ratios=ratios,
         sorting=sorting,
         color=color,
@@ -676,7 +701,64 @@ def latest_ratings(prefs: Any) -> dict[str, float]:
     return out
 
 
+def _record_dims(rec: dict[str, Any]) -> tuple[int, int]:
+    """从下载记录里取 (宽, 高)：优先 dimension_x/y，缺失时解析 resolution。"""
+    try:
+        w = int(rec.get("dimension_x") or 0)
+        h = int(rec.get("dimension_y") or 0)
+    except (TypeError, ValueError):
+        w = h = 0
+    if w > 0 and h > 0:
+        return w, h
+    text = str(rec.get("resolution") or "").strip().lower().replace(" ", "")
+    a, sep, b = text.partition("x")
+    if sep and a.isdigit() and b.isdigit():
+        return int(a), int(b)
+    return 0, 0
+
+
+def _ratio_match(w: int, h: int, ratio_csv: Any) -> bool:
+    """记录的方向/比例是否匹配所选比例（空 = 不限比例）。"""
+    tokens = [t.strip().lower() for t in str(ratio_csv or "").split(",") if t.strip()]
+    if not tokens:
+        return True
+    if w <= 0 or h <= 0:
+        return False
+    ar = w / h
+    for token in tokens:
+        if token == RATIO_PORTRAIT:
+            if h > w:
+                return True
+        elif token == RATIO_LANDSCAPE:
+            if w > h:
+                return True
+        else:
+            a, sep, b = token.partition("x")
+            if sep and a.isdigit() and b.isdigit() and int(b) > 0:
+                target = int(a) / int(b)
+                if abs(math.log(ar / target)) <= 0.06:
+                    return True
+    return False
+
+
+def _resolution_match(w: int, h: int, mode: str, value: Any) -> bool:
+    """记录的分辨率是否满足 `atleast` / `exact` 约束（空值 = 不限）。"""
+    text = str(value or "").strip().lower()
+    if not text:
+        return True
+    a, sep, b = text.partition("x")
+    if not (sep and a.isdigit() and b.isdigit()):
+        return True
+    rw, rh = int(a), int(b)
+    if w <= 0 or h <= 0:
+        return False
+    if str(mode or "").strip().lower() == "exact":
+        return w == rw and h == rh
+    return w >= rw and h >= rh
+
+
 def _library_reuse_pick(cfg: Config, store: DownloadStore, prefs: Any, *,
+                        filters: dict[str, Any] | None = None,
                         on_stage: ProgressCb | None = None
                         ) -> dict[str, Any] | None:
     """掷骰子决定"这次要不要复用本地图库里的高分图"。要就设成桌面并返回记录。
@@ -703,6 +785,16 @@ def _library_reuse_pick(cfg: Config, store: DownloadStore, prefs: Any, *,
             current = get_current_wallpaper()
         except Exception:             # noqa: BLE001 - 读不到就当没有当前壁纸
             current = ""
+        ratio_csv = ""
+        res_mode = "atleast"
+        res_value = ""
+        if filters:
+            ratio_csv = resolve_ratio_value(filters.get("ratios", cfg.get("ratio")))
+            res_mode = str(filters.get("resolution_mode") or "atleast")
+            if res_mode == "exact":
+                res_value = str(filters.get("resolutions") or "")
+            else:
+                res_value = str(filters.get("atleast") or "")
         candidates: list[tuple[dict[str, Any], float]] = []
         for rec in store.all():
             iid = str(rec.get("id") or "").strip()
@@ -714,6 +806,13 @@ def _library_reuse_pick(cfg: Config, store: DownloadStore, prefs: Any, *,
                 continue
             if current and same_path(path, current):
                 continue
+            if filters:
+                # 搜索页的随机换一张带了比例/分辨率条件：复用的旧图也要满足，
+                # 否则选了竖屏却复用了横屏旧图，界面上完全看不出原因。
+                w, h = _record_dims(rec)
+                if not _ratio_match(w, h, ratio_csv) or not _resolution_match(
+                        w, h, res_mode, res_value):
+                    continue
             candidates.append((rec, score))
         if not candidates:
             log.info("复用图库：没有评分 ≥ %g 且文件还在的图，改为下载新图",
@@ -792,15 +891,58 @@ def describe_filters(filters: dict[str, Any], keyword: str = "") -> str:
     """
     kw = keyword or str(filters.get("keyword") or "")
     parts = [f"关键词「{kw}」" if kw else "不限关键词"]
-    res = str(filters.get("atleast") or "")
-    if res:
-        parts.append(f"≥{res}")
+    mode = str(filters.get("resolution_mode") or "atleast")
+    if mode == "exact":
+        res = str(filters.get("resolutions") or "")
+        if res:
+            parts.append(f"={res}")
+    else:
+        res = str(filters.get("atleast") or "")
+        if res:
+            parts.append(f"≥{res}")
     ratio = str(filters.get("ratios") or "")
-    parts.append(ratio.replace("x", ":") if ratio else "不限比例")
+    if ratio == "portrait":
+        parts.append("竖屏")
+    elif ratio == "landscape":
+        parts.append("横屏")
+    else:
+        parts.append(ratio.replace("x", ":") if ratio else "不限比例")
     sorting = str(filters.get("sorting") or "")
     if sorting:
         parts.append(sorting)
     return " · ".join(parts)
+
+
+def _search_with_sort_fallback(client: WallhavenClient, *, keyword: str, page: int,
+                               atleast: Any, resolutions: Any = None,
+                               categories: Any, ratios: Any,
+                               sorting: Any, order: Any, color: Any,
+                               ) -> tuple[dict[str, Any], Any]:
+    """搜一次；`toplist` 排序下零结果时自动退回 `favorites` 再搜一次。
+
+    为什么（2026-12-17 实测）：wallhaven 的 `toplist` 只覆盖"收藏量够高"的
+    一小撮图。`studio ghibli` + 1920x1080 + 16x9 在 `toplist` 下 `total=0`，
+    换 `favorites` 有 273 张——用户手动搜（搜索页默认 favorites）明明有结果，
+    随机换壁纸却报"没有搜到结果"。只换排序，其余筛选条件原样保留。
+
+    返回 `(结果, 实际生效的排序)`：调用方后续重试应沿用生效后的排序，
+    免得每次都先撞一次 toplist 的空结果。
+    """
+    result = client.search(keyword=keyword, page=page, atleast=atleast,
+                           resolutions=resolutions,
+                           categories=categories, ratios=ratios, sorting=sorting,
+                           order=order, color=color)
+    if str(sorting or "").lower() != "toplist":
+        return result, sorting
+    meta = result.get("meta") or {}
+    if (result.get("items") or []) or int(meta.get("total") or 0) > 0:
+        return result, sorting
+    log.info("关键词「%s」在 toplist 排序下没有结果，改用 favorites 再搜", keyword)
+    result = client.search(keyword=keyword, page=1, atleast=atleast,
+                           resolutions=resolutions,
+                           categories=categories, ratios=ratios,
+                           sorting="favorites", order=order, color=color)
+    return result, "favorites"
 
 
 def random_wallpaper(cfg: Config | None = None, *,
@@ -849,13 +991,40 @@ def random_wallpaper(cfg: Config | None = None, *,
     f = dict(filters or {})
     override = keyword_override or (str(f.get("keyword") or "").strip() or None)
 
+    # 先把比例 / 分辨率解析出来：复用图库过滤和后面的搜索都要用同一份，
+    # 免得"搜索条件按竖屏搜、复用却拿了一张横屏旧图"。
+    if f:
+        ratios = resolve_ratio_value(f.get("ratios", cfg.get("ratio")))
+        mode = str(f.get("resolution_mode") or "atleast").strip().lower()
+        if mode == "exact":
+            resolutions = str(f.get("resolutions") or "")
+            atleast = ""
+        else:
+            atleast = str(f.get("atleast") or "")
+            resolutions = ""
+        if not atleast and not resolutions:
+            mode, value = resolve_resolution(cfg, ratios)
+            atleast = value if mode == "atleast" else ""
+            resolutions = value if mode == "exact" else ""
+        f = {**f, "ratios": ratios, "resolution_mode": mode,
+             "atleast": atleast, "resolutions": resolutions}
+    else:
+        ratios = resolve_ratio_value(cfg.get("ratio"))
+        mode, value = resolve_resolution(cfg, ratios)
+        atleast = value if mode == "atleast" else ""
+        resolutions = value if mode == "exact" else ""
+
     # ---- 复用本地图库（2026-12-14）
     #
     # 概率命中的话**直接设桌面并返回**，连搜索都不发——这是唯一一条"不下载新图"
     # 的随机路径。只在用户没指定关键词时走：指定了主题却给一张别的图，等于没按
     # 他说的做。挑不到高分图时自动退回下面的正常流程，用户不会看到失败。
     if apply and not override and not str(f.get("keyword") or "").strip():
-        reused = _library_reuse_pick(cfg, store, prefs, on_stage=on_stage)
+        reused = _library_reuse_pick(
+            cfg, store, prefs,
+            filters={"ratios": ratios, "resolution_mode": mode,
+                     "atleast": atleast, "resolutions": resolutions},
+            on_stage=on_stage)
         if reused is not None:
             return reused
 
@@ -874,8 +1043,6 @@ def random_wallpaper(cfg: Config | None = None, *,
         else:
             on_stage(f"使用关键词「{keyword}」")
 
-    atleast = str(f.get("atleast") or "") or resolve_atleast(cfg)
-    ratios = f.get("ratios", cfg.get("ratio"))
     sorting = f.get("sorting", cfg.get("sorting"))
     order = f.get("order", cfg.get("order"))
     categories = f.get("categories")
@@ -895,7 +1062,8 @@ def random_wallpaper(cfg: Config | None = None, *,
         picked = _try_explore(
             cfg, client, downloader, store, prefs, explore,
             atleast=atleast, categories=categories, ratios=ratios,
-            sorting=sorting, order=order, color=color, apply=apply,
+            sorting=sorting, order=order, color=color,
+            resolutions=resolutions, apply=apply,
             on_stage=on_stage,
         )
         if picked is not None:
@@ -904,13 +1072,19 @@ def random_wallpaper(cfg: Config | None = None, *,
         # 局部里用探索查询）。**不能因为一次探索失败就整次换壁纸失败。**
 
     # 多试几页，尽量避开已经下载过的图
+    # `page_cap`：拿到 `last_page` 后记住它，后续重试只在有效页范围内抽。
+    # 以前固定 `randint(1, 5)`，遇到结果不足 5 页的关键词（toplist 下
+    # `one piece` 只有 1 页、`cyberpunk anime` 只有 1 页）有 80% 概率抽到空页，
+    # 4 次全空就误报"没有搜到结果"。
+    page_cap: int | None = None
     for attempt in range(4):
-        page = random.randint(1, 5)
+        page = random.randint(1, min(5, page_cap) if page_cap else 5)
         try:
-            result = client.search(
-                keyword=keyword, page=page, atleast=atleast,
-                categories=categories, ratios=ratios, sorting=sorting, order=order,
-                color=color,
+            result, sorting = _search_with_sort_fallback(
+                client, keyword=keyword, page=page, atleast=atleast,
+                resolutions=resolutions,
+                categories=categories, ratios=ratios, sorting=sorting,
+                order=order, color=color,
             )
         except WallpaperError as exc:
             last_error = exc
@@ -922,6 +1096,21 @@ def random_wallpaper(cfg: Config | None = None, *,
             continue
 
         items = result.get("items") or []
+        meta = result.get("meta") or {}
+        total = int(meta.get("total") or 0)
+        last_page = int(meta.get("last_page") or 0)
+        if not items:
+            last_error = NoResult(f"关键词「{keyword}」没有搜到结果")
+            if total > 0 and last_page > 0 and page > last_page:
+                # 页码越过最后一页：接口返回空列表但 total>0，不是"没结果"
+                page_cap = last_page
+                continue
+            if total == 0:
+                # 真没结果：换页也不会有不同答案，别再白烧配额
+                break
+            continue
+        if last_page > 0:
+            page_cap = last_page
         item = pick_random_item(items, store, prefs=prefs, cfg=cfg)
         if item is None:
             last_error = NoResult(f"关键词「{keyword}」没有搜到结果")
@@ -1015,7 +1204,8 @@ def _try_explore(cfg: Config, client: WallhavenClient, downloader: Downloader,
                  store: DownloadStore, prefs: PrefsLike | None,
                  explore: tuple[str, tuple[str, str]], *,
                  atleast: str, categories: Any, ratios: Any, sorting: Any,
-                 order: Any, color: Any, apply: bool = True,
+                 order: Any, color: Any, resolutions: str = "",
+                 apply: bool = True,
                  on_stage: ProgressCb | None = None
                  ) -> dict[str, Any] | None:
     """走一次探索通道。成功返回记录，失败返回 None（调用方退回普通通道）。
@@ -1029,9 +1219,11 @@ def _try_explore(cfg: Config, client: WallhavenClient, downloader: Downloader,
         on_stage(f"惊喜探索：{pair[0]} × {pair[1]}"
                  "（你喜欢的主题 × 你较少尝试的风格）")
     try:
-        result = client.search(keyword=query, page=1, atleast=atleast,
-                               categories=categories, ratios=ratios,
-                               sorting=sorting, order=order, color=color)
+        result, _used_sorting = _search_with_sort_fallback(
+            client, keyword=query, page=1, atleast=atleast,
+            resolutions=resolutions,
+            categories=categories, ratios=ratios,
+            sorting=sorting, order=order, color=color)
     except WallpaperError as exc:
         log.warning("探索查询「%s」搜索失败：%s", query, exc)
         return None
@@ -1211,29 +1403,69 @@ def handle_rating_result(record: dict[str, Any], result: dict[str, Any],
         return out
 
 
+def rerate_wallpaper(record: dict[str, Any], result: dict[str, Any],
+                     cfg: Config, *, prefs: Any = None) -> bool:
+    """历史页重新打分：只更新偏好统计，**不做低分撤图 / 回退 / 回收站**。
+
+    与 `handle_rating_result()` 的区别：历史页改分是"修正对一张已有壁纸的
+    评价"，不是"刚换上的这张不要了"。所以这里直接走 `apply_rating()`
+    （它内部会覆盖同一张图的旧明细并重放统计），绝不调用 `discard_wallpaper()`。
+    取消 / 跳过不记任何东西。
+    """
+    try:
+        if not isinstance(result, dict):
+            return False
+        if result.get("cancelled") or result.get("skipped"):
+            return False
+        from .prefs import apply_rating
+        ok = apply_rating(record, result, cfg, prefs=prefs)
+        if ok:
+            out: dict[str, Any] = {"recorded": True}
+            _auto_update_keywords_after_rating(cfg, prefs, out)
+        return bool(ok)
+    except Exception as exc:      # noqa: BLE001
+        log.error("更新评分失败：%s", exc)
+        return False
+
+
 # --------------------------------------------------------------------- 低分清理
 def low_rated_ids(prefs: Any, threshold: float = LOW_SCORE_MAX) -> list[str]:
     """从评分明细里挑出**打过低分**（总分 ≤ threshold）的图片 id。
 
+    只认用户的**真实评分**：跳过 `skipped`（没看）、`reused`（从历史页设为壁纸
+    的弱正样本，分数固定 7.0，不是评价）和 `rejected`（换回上一张的弱负样本）。
+    同一张图以**最近一次真实评分**为准——以前那张图被打过低分、后来改成了高分，
+    不能还留在待清理名单里（`apply_rating` 正常会覆盖旧行，但老数据/重复行仍可能存在）。
+
     去重、保持首次出现顺序。读不到评分明细就返回空列表——这个函数只服务
     "清理低分壁纸"这一个动作，读不到等于没什么可清，不该抛异常。
     """
+    latest: dict[str, dict[str, Any]] = {}
+    try:
+        rows = getattr(prefs, "ratings", None) or ()
+        for row in rows:
+            if not isinstance(row, dict) or row.get("skipped"):
+                continue
+            if row.get("reused") or row.get("rejected"):
+                continue
+            iid = str(row.get("image_id") or "").strip()
+            if not iid:
+                continue
+            try:
+                float(row.get("total"))
+            except (TypeError, ValueError):
+                continue
+            latest[iid] = row          # 后写的覆盖先写的（明细按时间追加）
+    except Exception as exc:      # noqa: BLE001 - 读不到就没什么可清
+        log.debug("读取低分壁纸明细失败：%s", exc)
+        return []
     out: list[str] = []
-    seen: set[str] = set()
-    for row in getattr(prefs, "ratings", None) or ():
-        if not isinstance(row, dict):
-            continue
-        if row.get("skipped"):
-            continue
+    for iid, row in latest.items():
         try:
             total = float(row.get("total"))
         except (TypeError, ValueError):
             continue
-        if total > float(threshold):
-            continue
-        iid = str(row.get("image_id") or "").strip()
-        if iid and iid not in seen:
-            seen.add(iid)
+        if total <= float(threshold):
             out.append(iid)
     return out
 

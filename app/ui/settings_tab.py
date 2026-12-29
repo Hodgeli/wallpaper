@@ -16,30 +16,23 @@ from ..config import (
     NAMING_LABEL_TO_KEY,
     NAMING_MODES,
     QUICK_TAGS,
-    RATIO_CHOICES,
-    RESOLUTION_CHOICES,
+    RATIO_AUTO,
     SORTING_CHOICES,
     THEME_LABEL_TO_KEY,
     THEME_MODES,
+    THUMB_SIZE_CHOICES,
+    THUMB_SIZE_LABELS,
     as_int,
 )
 from ..images import cache_size_mb, clear_cache, evict_cache
 from ..logsetup import get_logger
 from ..service import migrate_wallpapers, split_keywords
-from ..winwall import auto_resolution_text, describe_displays, open_in_explorer
+from ..winwall import describe_displays, open_in_explorer
+from .filter_widgets import RatioPicker, ResolutionPicker
 from .prefs_panel import PrefsPanel
 from .widgets import bind_dynamic_wrap, iter_wrapped_hints
 
 log = get_logger("ui.settings")
-
-AUTO_PREFIX = "自适应"
-CUSTOM_LABEL = "自定义"
-
-
-def auto_label() -> str:
-    """自适应的显示文本。必须在运行时算——DPI 感知在构造主窗口时才开启，
-    模块导入阶段拿到的是被系统缩放过的错误分辨率。"""
-    return f"{AUTO_PREFIX}（{auto_resolution_text()}）"
 
 
 class SettingsTab(ttk.Frame):
@@ -153,20 +146,16 @@ class SettingsTab(ttk.Frame):
                                    padx=10, pady=(0, 10))
 
         ttk.Label(g2, text="默认分辨率").grid(row=2, column=0, sticky="w", padx=10, pady=(0, 8))
-        self.var_resolution = tk.StringVar()
-        self.cmb_res = ttk.Combobox(
-            g2, textvariable=self.var_resolution, state="readonly",
-            values=[auto_label()] + RESOLUTION_CHOICES[1:])
-        self.cmb_res.grid(row=2, column=1, sticky="w", pady=(0, 8), padx=(0, 10))
-        self.cmb_res.bind("<<ComboboxSelected>>", self._on_res_change)
+        self.res_picker = ResolutionPicker(
+            g2, custom_resolver=self.app.ask_custom_resolution,
+            on_change=self._on_filter_changed)
+        self.res_picker.grid(row=2, column=1, sticky="w", pady=(0, 8), padx=(0, 10))
         self.lbl_displays = ttk.Label(g2, text=describe_displays(), style="Hint.TLabel")
         self.lbl_displays.grid(row=3, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 10))
 
         ttk.Label(g2, text="默认比例").grid(row=4, column=0, sticky="w", padx=10, pady=(0, 8))
-        self.var_ratio = tk.StringVar()
-        ttk.Combobox(g2, textvariable=self.var_ratio, state="readonly",
-                     values=list(RATIO_CHOICES)).grid(row=4, column=1, sticky="w",
-                                                      pady=(0, 8), padx=(0, 10))
+        self.ratio_picker = RatioPicker(g2, on_change=self._on_filter_changed)
+        self.ratio_picker.grid(row=4, column=1, sticky="w", pady=(0, 8), padx=(0, 10))
 
         ttk.Label(g2, text="默认排序").grid(row=5, column=0, sticky="w", padx=10, pady=(0, 8))
         self.var_sorting = tk.StringVar()
@@ -228,29 +217,39 @@ class SettingsTab(ttk.Frame):
                   style="Hint.TLabel").grid(row=3, column=0, columnspan=2, sticky="w",
                                             padx=10, pady=(0, 10))
 
+        ttk.Label(g3, text="缩略图大小").grid(row=4, column=0, sticky="w",
+                                             padx=10, pady=(0, 8))
+        self.var_thumb_size = tk.StringVar()
+        ttk.Combobox(g3, textvariable=self.var_thumb_size, state="readonly",
+                     values=list(THUMB_SIZE_CHOICES)).grid(
+            row=4, column=1, sticky="w", pady=(0, 8), padx=(0, 10))
+        ttk.Label(g3, text="只影响搜索页缩略图行高，保存后立即生效。",
+                  style="Hint.TLabel").grid(row=5, column=0, columnspan=2, sticky="w",
+                                            padx=10, pady=(0, 10))
+
         self.var_nsfw = tk.BooleanVar()
         ttk.Checkbutton(g3, text="允许 NSFW / Sketchy 内容（需要填 API Key，默认关闭）",
-                        variable=self.var_nsfw).grid(row=4, column=0, columnspan=2,
+                        variable=self.var_nsfw).grid(row=6, column=0, columnspan=2,
                                                      sticky="w", padx=10, pady=(0, 6))
 
         self.var_offline_fallback = tk.BooleanVar()
         ttk.Checkbutton(g3, text="wallhaven 连不上时，改从本地已下载的图里换一张（默认关闭）",
-                        variable=self.var_offline_fallback).grid(row=5, column=0,
+                        variable=self.var_offline_fallback).grid(row=7, column=0,
                                                                  columnspan=2, sticky="w",
                                                                  padx=10, pady=(0, 2))
         ttk.Label(g3, text="开启后，对方服务器故障 / 网络不通时不会直接报错，"
                            "而是从历史图库里随机换一张。换到的不是新图，所以默认关闭。",
-                  style="Hint.TLabel").grid(row=6, column=0, columnspan=2, sticky="w",
+                  style="Hint.TLabel").grid(row=8, column=0, columnspan=2, sticky="w",
                                             padx=10, pady=(0, 10))
 
-        ttk.Label(g3, text="wallhaven API Key").grid(row=7, column=0, sticky="w",
+        ttk.Label(g3, text="wallhaven API Key").grid(row=9, column=0, sticky="w",
                                                      padx=10, pady=(0, 8))
         self.var_apikey = tk.StringVar()
         ttk.Entry(g3, textvariable=self.var_apikey, show="●").grid(
-            row=7, column=1, sticky="ew", pady=(0, 8), padx=(0, 10))
+            row=9, column=1, sticky="ew", pady=(0, 8), padx=(0, 10))
         ttk.Label(g3, text="到 wallhaven.cc → My Account → Settings → API Key 免费申请。"
                            "留空则只能搜 SFW 内容。",
-                  style="Hint.TLabel").grid(row=8, column=0, columnspan=2, sticky="w",
+                  style="Hint.TLabel").grid(row=10, column=0, columnspan=2, sticky="w",
                                             padx=10, pady=(0, 10))
 
         # ---------------------------------------------------- 偏好学习
@@ -388,18 +387,13 @@ class SettingsTab(ttk.Frame):
         self.var_keyword.set(cfg.get("default_keyword") or "")
         self._refresh_keyword_hint()
 
-        res = (cfg.get("resolution") or "auto").strip()
-        self._custom_res = None
-        if res in ("", "auto"):
-            self.var_resolution.set(auto_label())
-        elif res in RESOLUTION_CHOICES:
-            self.var_resolution.set(res)
-        else:
-            self._custom_res = res
-            self.var_resolution.set(f"{CUSTOM_LABEL}：{res}")
-
         ratio = cfg.get("ratio")
-        self.var_ratio.set(_label_of(RATIO_CHOICES, ratio, "16:9 + 16:10（默认）"))
+        self.ratio_picker.set_ratio(RATIO_AUTO if ratio is None else ratio)
+        self.res_picker.set_orientation(self.ratio_picker.orientation())
+
+        res = str(cfg.get("resolution") or "auto")
+        self.res_picker.set_resolution(
+            str(cfg.get("resolution_mode") or "atleast"), res)
 
         sorting = (cfg.get("sorting") or "favorites")
         self.var_sorting.set(_label_of(
@@ -412,6 +406,8 @@ class SettingsTab(ttk.Frame):
                                                FILL_MODE_LABELS["fill"]))
         self.var_theme.set(THEME_MODES.get(cfg.get("theme") or "auto",
                                            THEME_MODES["auto"]))
+        self.var_thumb_size.set(THUMB_SIZE_LABELS.get(
+            str(cfg.get("thumb_size") or "medium"), "中"))
         self.var_nsfw.set(bool(cfg.get("nsfw")))
         self.var_offline_fallback.set(bool(cfg.get("offline_fallback")))
         self.var_apikey.set(cfg.get("api_key") or "")
@@ -438,13 +434,8 @@ class SettingsTab(ttk.Frame):
                                  f"无法创建或写入这个目录：\n{save_dir}\n\n{exc}", parent=self)
             return
 
-        res_text = self.var_resolution.get()
-        if res_text.startswith(AUTO_PREFIX):
-            resolution = "auto"
-        elif res_text.startswith(CUSTOM_LABEL):
-            resolution = self._custom_res or "auto"
-        else:
-            resolution = res_text
+        resolution = self.res_picker.get_value()
+        resolution_mode = self.res_picker.get_mode()
 
         color = self.var_color.get().strip().lstrip("#")
         if color and not _is_hex(color):
@@ -484,13 +475,15 @@ class SettingsTab(ttk.Frame):
             naming=NAMING_LABEL_TO_KEY.get(self.var_naming.get(), "keyword_res_id"),
             default_keyword=new_keyword,
             resolution=resolution,
-            ratio=RATIO_CHOICES.get(self.var_ratio.get(), "16x9,16x10"),
+            resolution_mode=resolution_mode,
+            ratio=self.ratio_picker.get_ratio(),
             sorting=SORTING_CHOICES.get(self.var_sorting.get(), ("favorites", "desc"))[0],
             order=SORTING_CHOICES.get(self.var_sorting.get(), ("favorites", "desc"))[1],
             category=CATEGORY_CHOICES.get(self.var_category.get(), "111"),
             color=color,
             fill_mode=FILL_LABEL_TO_KEY.get(self.var_fill.get(), "fill"),
             theme=THEME_LABEL_TO_KEY.get(self.var_theme.get(), "auto"),
+            thumb_size=THUMB_SIZE_CHOICES.get(self.var_thumb_size.get(), "medium"),
             nsfw=bool(self.var_nsfw.get()),
             offline_fallback=bool(self.var_offline_fallback.get()),
             api_key=self.var_apikey.get().strip(),
@@ -518,6 +511,10 @@ class SettingsTab(ttk.Frame):
                 search_tab.set_default_keyword(new_keyword)
             except Exception as exc:  # noqa: BLE001
                 log.warning("同步默认关键词到搜索页失败：%s", exc)
+            try:
+                search_tab.set_thumb_size(str(cfg.get("thumb_size") or "medium"))
+            except Exception as exc:  # noqa: BLE001
+                log.warning("同步缩略图大小到搜索页失败：%s", exc)
 
         # 清缓存会 glob 整个缓存目录并逐文件 stat——缓存攒到几百 MB 时是实打实的
         # 一次卡顿（历史第 6 条就是为这个把同一调用挪进工作线程的，这里当初漏了）。
@@ -897,14 +894,8 @@ class SettingsTab(ttk.Frame):
         except OSError as exc:
             self.app.report_error(WallpaperError(f"打开目录失败：{exc}"))
 
-    def _on_res_change(self, _event: tk.Event) -> None:
-        if self.var_resolution.get() == CUSTOM_LABEL:
-            value = self.app.ask_custom_resolution()
-            if value:
-                self._custom_res = value
-                self.var_resolution.set(f"{CUSTOM_LABEL}：{value}")
-            else:
-                self.var_resolution.set(auto_label())
+    def _on_filter_changed(self) -> None:
+        self.res_picker.set_orientation(self.ratio_picker.orientation())
 
     def _sync_proxy_state(self) -> None:
         manual = self.var_proxy_mode.get() == "手动指定"

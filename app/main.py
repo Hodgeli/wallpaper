@@ -275,6 +275,13 @@ def main(argv: list[str] | None = None) -> int:
         to_stderr=not (args.random or args.rollback),
     )
     ensure_dirs()
+    # 无界面模式也要先开 DPI 感知：否则 list_monitors() 拿到的是系统缩放后的
+    # 虚拟化分辨率，「自动比例 / 自适应分辨率」会按错的值算。
+    try:
+        from .winwall import enable_dpi_awareness
+        enable_dpi_awareness()
+    except Exception:      # noqa: BLE001 - 非 Windows / API 缺失不该挡住启动
+        pass
 
     if args.random:
         return run_random(silent=args.silent, keyword=args.keyword,

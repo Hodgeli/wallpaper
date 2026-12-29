@@ -39,10 +39,14 @@ from .logsetup import get_logger
 
 log = get_logger("prefs")
 
-RATINGS_VERSION = 1
+RATINGS_VERSION = 2
 
 # 中性分：没有信息时的默认值，也是时间衰减的回归目标
 NEUTRAL = 5.0
+
+# 满分：打分窗的星标 / 10 分。这类评分会给相关特征的 fav_count 记一笔，
+# 搜索打分时按"满分占比"放大该特征的权重（见 favorite_multiplier）。
+FAVORITE_SCORE = 10.0
 
 # 「换回上一张」记的弱负分，以及它用的 α 缩放。
 #
@@ -281,11 +285,12 @@ class Stat:
     EWMA 的意义就在这里：增量更新，O(1)，内存恒定。
     """
 
-    __slots__ = ("avg", "count", "raw_count", "updated_at", "updated_seq")
+    __slots__ = ("avg", "count", "raw_count", "updated_at", "updated_seq",
+                 "fav_count")
 
     def __init__(self, avg: float = NEUTRAL, count: float = 0.0,
                  raw_count: int = 0, updated_at: str = "",
-                 updated_seq: int = 0) -> None:
+                 updated_seq: int = 0, fav_count: float = 0.0) -> None:
         self.avg = avg
         self.count = count
         self.raw_count = raw_count
@@ -293,15 +298,21 @@ class Stat:
         # 上次被更新时"这是第几次有效评分"。**只给"按次数衰减"用**（N22）：
         # 时间模式看 `updated_at`，次数模式看它。两个都存着，切换模式不用迁移。
         self.updated_seq = updated_seq
+        # 满分（10 分）样本的加权计数。读取时按 fav_count/count 的衰减后占比
+        # 放大该特征的搜索权重；老文件没有这个键，默认 0 即"还没记过满分"。
+        self.fav_count = fav_count
 
     # ---------------------------------------------------------- 更新
     def update(self, score: float, weight: float = 1.0, alpha: float = 0.30,
-               seq: int = 0) -> None:
+               seq: int = 0, *, favorite: bool = False) -> None:
         """吃进一次评分。
 
         weight 是特征的置信权重（IDF 算出来，0~1）。权重低 → 有效学习率低，
         即"这个词不够有区分度，别太当真"。它同时压低 count 的增长，
         让这个特征在后面被当作"样本不足"对待。
+
+        `favorite=True`（总分 10）时额外累加 `fav_count`，供读取时的满分加权用；
+        avg/count 的更新与普通评分完全一致（满分本身也照常把均分往 10 推）。
 
         `seq` 是当前的评分序号（见 `Stat.updated_seq`）。
         """
@@ -311,6 +322,8 @@ class Stat:
         eff_alpha = clamp(alpha * weight, 0.0, 1.0)
         self.avg = eff_alpha * score + (1.0 - eff_alpha) * self.avg
         self.count += weight
+        if favorite:
+            self.fav_count += weight
         self.raw_count += 1
         self.updated_at = _now()
         if seq > 0:
@@ -337,15 +350,26 @@ class Stat:
         传了 `seq` 且 `half_life_count > 0` 才走次数模式；否则回落到时间模式
         （这样老的调用点一行都不用改）。
         """
+        return NEUTRAL + (self.avg - NEUTRAL) * self.decay_factor(
+            now, half_life_days, seq=seq, half_life_count=half_life_count)
+
+    def decay_factor(self, now: datetime | None = None,
+                     half_life_days: float = 90.0, *,
+                     seq: int | None = None,
+                     half_life_count: float = 0.0) -> float:
+        """当前衰减系数 d（0~1）。时间 / 次数两种模式的判断只在这里写一遍。
+
+        `decayed_avg` 和 `favorite_multiplier` 共用它——各写一份的话，
+        切到"按次数"时总有一处会悄悄沿用时间模式。
+        """
         if seq is not None and half_life_count > 0:
             span = int(seq) - int(self.updated_seq)
             if span <= 0:
-                return self.avg
-            return NEUTRAL + (self.avg - NEUTRAL) * (0.5 ** (span / half_life_count))
+                return 1.0
+            return 0.5 ** (span / half_life_count)
         if half_life_days <= 0:
-            return self.avg
-        d = _decay_factor(self.updated_at, now, half_life_days)
-        return NEUTRAL + (self.avg - NEUTRAL) * d
+            return 1.0
+        return _decay_factor(self.updated_at, now, half_life_days)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -354,6 +378,7 @@ class Stat:
             "raw_count": self.raw_count,
             "updated_at": self.updated_at,
             "updated_seq": self.updated_seq,
+            "fav_count": round(self.fav_count, 4),
         }
 
     @classmethod
@@ -367,6 +392,7 @@ class Stat:
             updated_at=str(raw.get("updated_at") or ""),
             # 老文件没有这个键 → 0 = "从没按次数衰减过"，正是该有的初始值
             updated_seq=int(as_int(raw.get("updated_seq"), 0)),
+            fav_count=as_float(raw.get("fav_count"), 0.0),
         )
 
 
@@ -515,8 +541,24 @@ def fit_score(dimension_x: Any, dimension_y: Any,
         return 0.5
 
     if monitors:
-        tw = max((int(m.get("width") or 0) for m in monitors), default=0)
-        th = max((int(m.get("height") or 0) for m in monitors), default=0)
+        # 选一台和图片方向匹配的显示器（竖图优先匹配竖屏显示器），而不是
+        # 跨显示器各取最大宽/最大高——后者在横竖屏混用时拼出一个两边都不存在
+        # 的分辨率，会把竖屏壁纸的适配度算歪。
+        def _area(m: dict) -> int:
+            return max(0, int(m.get("width") or 0)) * max(0, int(m.get("height") or 0))
+
+        matching = [
+            m for m in monitors
+            if _area(m) > 0 and (
+                (dx > dy and int(m.get("width") or 0) > int(m.get("height") or 0))
+                or (dy > dx and int(m.get("height") or 0) > int(m.get("width") or 0))
+                or (dx == dy and int(m.get("width") or 0) == int(m.get("height") or 0))
+            )
+        ]
+        pool = matching or monitors
+        best = max(pool, key=lambda m: (_area(m), bool(m.get("primary"))))
+        tw = int(best.get("width") or 0)
+        th = int(best.get("height") or 0)
     else:
         tw = th = 0
     if tw <= 0 or th <= 0:
@@ -596,6 +638,9 @@ ADV_PARAM_SPECS: tuple[tuple[str, str, float, float, float, str], ...] = (
      "高分的。0 = 关掉；1.0 = 每次都复用（调试用）。只在你没指定关键词时生效。"),
     ("pref_reuse_min_score", "复用图库的最低分", 0.0, 10.0, 0.5,
      "只有评分不低于这个分数的图才会被复用。低于它的图你其实不想再看。"),
+    ("pref_favorite_boost", "满分加权倍数", 1.0, 3.0, 0.1,
+     "满分（10 分）壁纸的标签在搜索打分里最多放大多少倍权重。"
+     "按该特征历史评分中满分所占比例线性生效；1.0 = 不加权。"),
     ("pref_mine_min_score", "标签挖掘最低分", 0.0, 10.0, 0.5,
      "从已下载图库挖关键词时，只有评分不低于这个分数的图才提供正面证据。"),
     ("pref_auto_keyword_max", "自动关键词上限", 1, 20, 1,
@@ -636,7 +681,7 @@ class PrefParams:
         "weight_cap", "temp", "floor", "min_idf_images", "idf_cutoff",
         "w_theme", "w_style", "w_resolution", "w_color", "w_category",
         "keyword_floor", "explore_p", "explore_cooldown",
-        "reuse_p", "reuse_min_score",
+        "reuse_p", "reuse_min_score", "favorite_boost",
         "decay_mode", "half_life_count",
     )
 
@@ -690,6 +735,11 @@ class PrefParams:
         self.reuse_min_score = clamp(
             as_float(cfg.get("pref_reuse_min_score"), _D["pref_reuse_min_score"]),
             0.0, 10.0)
+        # 满分（10 分）标签的权重倍数上限。夹到 1.0~3.0：1.0 = 关掉加权，
+        # 再大就会让少数满分样本压过整体偏好。
+        self.favorite_boost = clamp(
+            as_float(cfg.get("pref_favorite_boost"), _D["pref_favorite_boost"]),
+            1.0, 3.0)
         # 衰减方式（N22）：认不出来的值一律回默认的 "time"，别让一个手改坏的
         # 字符串把"衰减"整个变成空操作。
         mode = str(cfg.get("pref_decay_mode") or _D["pref_decay_mode"]).strip().lower()
@@ -783,6 +833,9 @@ def _dimension_score(names: Iterable[str], table: dict[str, Stat],
             continue
         w = prefs.idf_for(name, p) if use_idf else 1.0
         if w > 0:
+            # 满分加权：该特征历史评分里 10 分占比越高，权重越靠近
+            # `pref_favorite_boost`；没有满分记录时乘数恒为 1，行为不变。
+            w *= prefs.favorite_multiplier(stat, p, now)
             pairs.append((prefs.decayed(stat, p, now), w))
     if not pairs:
         return None
@@ -825,7 +878,8 @@ def content_score(item: dict[str, Any], themes: list[str], styles: list[str],
         cat = _item_category(item)
         stat = prefs.category_stats.get(cat) if cat else None
         if stat is not None:
-            parts.append((prefs.decayed(stat, p, now), w_cat))
+            parts.append((prefs.decayed(stat, p, now),
+                          w_cat * prefs.favorite_multiplier(stat, p, now)))
 
     # 分辨率：客观分，不依赖历史，任何一张图都能算
     if w_res > 0:
@@ -1078,6 +1132,62 @@ class PreferenceStore:
                                    if str(w).strip()],
                     "updated_at": str(auto.get("updated_at") or ""),
                 }
+            # v1 → v2：给已有的满分评分补记 fav_count。只补字段、不重放统计，
+            # 免得把老明细里没存 colors/category 的那些维度整段清空。
+            version = as_int(raw.get("version"), 1)
+            if version < RATINGS_VERSION:
+                self._backfill_favorite_counts()
+                self.save()
+
+    def _backfill_favorite_counts(self) -> None:
+        """按评分明细给已有统计补记满分计数（v1 → v2 迁移）。
+
+        权重口径与 `_apply_stats` 一致：关键词 / 配色 / 分类按 1.0，主题 / 风格
+        按当前 IDF。任何失败都只记日志——迁移失败不能挡住程序启动。
+        """
+        try:
+            p = PrefParams(get_config())
+        except Exception as exc:      # noqa: BLE001
+            log.warning("补记满分权重时读取配置失败（跳过迁移）：%s", exc)
+            return
+        with self._lock:
+            for row in self.ratings:
+                if not isinstance(row, dict):
+                    continue
+                if row.get("skipped") or row.get("rejected") or row.get("reused"):
+                    continue
+                try:
+                    total = float(row.get("total"))
+                except (TypeError, ValueError):
+                    continue
+                if total < FAVORITE_SCORE:
+                    continue
+                kw = str(row.get("keyword") or "")
+                if kw:
+                    stat = self.keyword_stats.get(kw)
+                    if stat is not None:
+                        stat.fav_count += 1.0
+                for name in row.get("styles") or []:
+                    stat = self.style_stats.get(str(name))
+                    if stat is not None:
+                        w = self.idf_for(str(name), p)
+                        if w > 0:
+                            stat.fav_count += w
+                for name in row.get("themes") or []:
+                    stat = self.theme_stats.get(str(name))
+                    if stat is not None:
+                        w = self.idf_for(str(name), p)
+                        if w > 0:
+                            stat.fav_count += w
+                for name in row.get("colors") or []:
+                    stat = self.color_stats.get(str(name))
+                    if stat is not None:
+                        stat.fav_count += 1.0
+                cat = str(row.get("category") or "")
+                if cat:
+                    stat = self.category_stats.get(cat)
+                    if stat is not None:
+                        stat.fav_count += 1.0
 
     def _backup_bad_file(self) -> Path | None:
         """把读不动的那份偏好数据改名留证。改名失败就保持原样（不删、不覆盖）。"""
@@ -1148,6 +1258,50 @@ class PreferenceStore:
             seq=self.rating_seq,
             half_life_count=(p.half_life_count if p.decay_mode == "count" else 0.0),
         )
+
+    def favorite_multiplier(self, stat: Stat, p: PrefParams,
+                            now: datetime | None = None) -> float:
+        """满分加权的读取乘数：1 + (boost - 1) × 衰减后的满分占比。
+
+        分母用 `stat.count`（样本总量，不衰减），分子 `fav_count` 用与 avg
+        相同的衰减系数——老偏好会随时间/次数淡出，不会永久霸占权重。
+        没有任何满分样本（或 boost=1）时恒为 1.0。
+        """
+        boost = float(getattr(p, "favorite_boost", 1.0))
+        if boost <= 1.0 or stat is None or stat.fav_count <= 0 or stat.count <= 0:
+            return 1.0
+        d = stat.decay_factor(
+            now, p.half_life_days, seq=self.rating_seq,
+            half_life_count=(p.half_life_count if p.decay_mode == "count" else 0.0))
+        share = clamp(stat.fav_count * d / stat.count, 0.0, 1.0)
+        return 1.0 + (boost - 1.0) * share
+
+    def latest_ratings(self) -> dict[str, dict[str, Any]]:
+        """每张图最近一条**真实评分**（跳过 / 复用 / 拒绝都不算）。
+
+        给历史页显示评分列、预填重新打分用。`reused`（历史页设为壁纸的弱正
+        样本）不覆盖用户原来打的分；同一张图多次真实评分时后写的生效。
+        """
+        out: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            for row in self.ratings:
+                if not isinstance(row, dict) or row.get("skipped"):
+                    continue
+                if row.get("reused") or row.get("rejected"):
+                    continue
+                iid = str(row.get("image_id") or "").strip()
+                if not iid:
+                    continue
+                try:
+                    total = float(row.get("total"))
+                except (TypeError, ValueError):
+                    continue
+                out[iid] = {
+                    "total": total,
+                    "rated_at": str(row.get("rated_at") or ""),
+                    "favorite": total >= FAVORITE_SCORE,
+                }
+        return out
 
     # ---------------------------------------------------------- 语料统计
     def note_tags(self, tags: Iterable[str], *, image_id: str = "") -> None:
@@ -1288,30 +1442,38 @@ class PreferenceStore:
         alpha = p.alpha * (REJECT_ALPHA_SCALE if rejected else 1.0)
         if reused:
             alpha *= REUSED_ALPHA_SCALE
+        # 满分（10 分）标记：从总分本身推出来，`record_rating` 与
+        # `rebuild_from_ratings` 都走这里，重放历史时自动一致。
+        favorite = total >= FAVORITE_SCORE
 
         # 1) 关键词层（Thompson Sampling 用的就是这个）
         if keyword:
-            self._stat(self.keyword_stats, keyword).update(total, 1.0, alpha, seq)
+            self._stat(self.keyword_stats, keyword).update(
+                total, 1.0, alpha, seq, favorite=favorite)
 
         # 2) 风格层
         for name in styles:
             w = self.idf_for(name, p)
             if w > 0:
-                self._stat(self.style_stats, name).update(style_score, w, alpha, seq)
+                self._stat(self.style_stats, name).update(
+                    style_score, w, alpha, seq, favorite=favorite)
 
         # 3) 主题层
         for name in themes:
             w = self.idf_for(name, p)
             if w > 0:
-                self._stat(self.theme_stats, name).update(theme_score, w, alpha, seq)
+                self._stat(self.theme_stats, name).update(
+                    theme_score, w, alpha, seq, favorite=favorite)
 
         # 4) 配色 / 分类。**权重恒为 1**，不走 IDF：配色是 36 个桶、分类只有 3 个，
         #    "出现率"没有区分度；而且它们的键带前缀，压根不在 `tag_doc_freq` 里。
         #    两者都用总分——它们不像"风格 / 主题"那样有独立的主观评分。
         for name in colors:
-            self._stat(self.color_stats, name).update(total, 1.0, alpha, seq)
+            self._stat(self.color_stats, name).update(
+                total, 1.0, alpha, seq, favorite=favorite)
         if category:
-            self._stat(self.category_stats, category).update(total, 1.0, alpha, seq)
+            self._stat(self.category_stats, category).update(
+                total, 1.0, alpha, seq, favorite=favorite)
 
         # 5) 负向组合：这一组「主题 × 风格」被明确否掉了。
         #

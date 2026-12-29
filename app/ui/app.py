@@ -605,7 +605,7 @@ class WallpaperPickerApp(tk.Tk):
         """弹出对话框让用户填 WxH，返回规范化的字符串或 None。"""
         value = simpledialog.askstring(
             "自定义分辨率",
-            "输入最小分辨率（宽 x 高），例如 2560x1440：",
+            "输入分辨率（宽 x 高），例如 2560x1440，竖屏填 1080x1920：",
             parent=self,
             initialvalue="2560x1440",
         )

@@ -15,7 +15,7 @@ APP_NAME = "WallpaperPicker"
 # 所以日志直接走标准库，logger 名字和 logsetup 的命名规则保持一致（能继承配置）。
 _log = logging.getLogger(f"{APP_NAME}.config")
 APP_DIR_NAME = "auto_wallpaper"
-APP_VERSION = "2.6.3"
+APP_VERSION = "2.7.0"
 
 # 低分线（2026-12-10）。打到这个分数及以下的壁纸会被判为"不要了"：
 # 打分当场就回退桌面 + 把这张移入回收站，历史遗留的靠设置页「清理低分壁纸」批量清。
@@ -136,13 +136,83 @@ CATEGORY_CHOICES = {
     "人物": "001",
 }
 
-RATIO_CHOICES = {
-    "16:9 + 16:10（默认）": "16x9,16x10",
-    "仅 16:9": "16x9",
-    "仅 16:10": "16x10",
-    "21:9 带鱼屏": "21x9",
-    "不限比例": "",
+# 比例分组（与 wallhaven 官网搜索面板一致）：
+# 每组：(分组名, ((API 值, 显示名), ...))
+RATIO_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    ("横屏", (("16x9", "16:9"), ("16x10", "16:10"))),
+    ("超宽", (("21x9", "21:9"), ("32x9", "32:9"), ("48x9", "48:9"))),
+    ("竖屏", (("9x16", "9:16"), ("10x16", "10:16"), ("9x18", "9:18"))),
+    ("方形 / 其他", (("1x1", "1:1"), ("3x2", "3:2"), ("4x3", "4:3"), ("5x4", "5:4"))),
+)
+RATIO_LANDSCAPE = "landscape"     # 官网「All Wide」
+RATIO_PORTRAIT = "portrait"       # 官网「All Portrait」
+RATIO_AUTO = "auto"               # 跟随最大显示屏的比例
+RATIO_WIDE_MEMBERS = frozenset({"16x9", "16x10", "21x9", "32x9", "48x9"})
+RATIO_LANDSCAPE_ASPECT = RATIO_WIDE_MEMBERS | frozenset({"3x2", "4x3", "5x4"})
+RATIO_PORTRAIT_MEMBERS = frozenset({"9x16", "10x16", "9x18"})
+RATIO_PRESET_VALUES: tuple[str, ...] = tuple(
+    v for _g, items in RATIO_GROUPS for v, _l in items)
+RATIO_LABELS: dict[str, str] = {
+    **{v: label for _g, items in RATIO_GROUPS for v, label in items},
+    RATIO_LANDSCAPE: "全部横屏",
+    RATIO_PORTRAIT: "全部竖屏",
 }
+RATIO_VALID_VALUES = frozenset(RATIO_LABELS) | {RATIO_AUTO}
+RATIO_OLD_DEFAULT = "16x9,16x10"
+
+
+def ratio_tokens(raw: Any) -> list[str]:
+    """把配置里的 ratio 字符串拆成合法 token 列表（去重、保持顺序）。"""
+    if raw is None:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in str(raw).split(","):
+        token = part.strip().lower()
+        if token in RATIO_VALID_VALUES and token not in seen:
+            seen.add(token)
+            out.append(token)
+    return out
+
+
+def ratio_orientation(raw: Any) -> str:
+    """由比例 token 推方向：`landscape` / `portrait` / `any`。
+
+    `auto` 需要先解析成具体比例（见 `winwall.resolve_ratio_value`）；未解析时
+    按 `any` 处理，宁可用保守下限也不要猜错方向。
+    """
+    tokens = ratio_tokens(raw)
+    if not tokens or RATIO_AUTO in tokens:
+        return "any"
+    portrait = all(t == RATIO_PORTRAIT or t in RATIO_PORTRAIT_MEMBERS for t in tokens)
+    landscape = all(t == RATIO_LANDSCAPE or t in RATIO_LANDSCAPE_ASPECT for t in tokens)
+    if portrait and not landscape:
+        return "portrait"
+    if landscape and not portrait:
+        return "landscape"
+    return "any"
+
+
+# 分辨率模式与官网预置（官网搜索面板的 At Least / Exactly 与 23 个预置值）
+RESOLUTION_MODES: dict[str, str] = {"atleast": "至少", "exact": "精确"}
+RESOLUTION_MODE_BY_LABEL: dict[str, str] = {v: k for k, v in RESOLUTION_MODES.items()}
+RESOLUTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("超宽", ("2560x1080", "3440x1440", "3840x1600")),
+    ("16:9", ("1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160")),
+    ("16:10", ("1280x800", "1600x1000", "1920x1200", "2560x1600", "3840x2400")),
+    ("4:3", ("1280x960", "1600x1200", "1920x1440", "2560x1920", "3840x2880")),
+    ("5:4", ("1280x1024", "1600x1280", "1920x1536", "2560x2048", "3840x3072")),
+)
+RESOLUTION_PRESET_VALUES: tuple[str, ...] = tuple(
+    v for _g, values in RESOLUTION_GROUPS for v in values)
+RESOLUTION_LABEL_BY_VALUE: dict[str, str] = {
+    v: f"{v}（{group}）"
+    for group, values in RESOLUTION_GROUPS for v in values
+}
+RESOLUTION_VALUE_BY_LABEL: dict[str, str] = {
+    label: value for value, label in RESOLUTION_LABEL_BY_VALUE.items()
+}
+RESOLUTION_MODE_DEFAULT = "atleast"
 
 SORTING_CHOICES = {
     "收藏数": ("favorites", "desc"),
@@ -152,8 +222,6 @@ SORTING_CHOICES = {
     "随机": ("random", "desc"),
     "点赞榜": ("toplist", "desc"),
 }
-
-RESOLUTION_CHOICES = ["自适应", "1920x1080", "2560x1440", "3840x2160", "2560x1600", "3440x1440", "自定义"]
 
 # 关键词留空时的内置回落分类。
 #
@@ -182,6 +250,10 @@ FALLBACK_KEYWORDS = [
 # 首屏快捷标签
 QUICK_TAGS = ["nature", "cyberpunk", "anime", "space", "mountains", "digital art", "robot", "cat"]
 
+# 搜索页缩略图大小（目标行高，见 ThumbGrid.THUMB_TARGET_H）
+THUMB_SIZE_CHOICES = {"小": "small", "中": "medium", "大": "large"}
+THUMB_SIZE_LABELS = {v: k for k, v in THUMB_SIZE_CHOICES.items()}
+
 DEFAULT_CONFIG: dict[str, Any] = {
     # 保存位置
     "save_dir": str(DEFAULT_SAVE_DIR),
@@ -189,7 +261,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # default_keyword 支持逗号分隔的多个关键词，每次随机取一个
     "default_keyword": "",
     "resolution": "auto",          # auto 或 "1920x1080" 这类字面量
-    "ratio": "16x9,16x10",
+    "resolution_mode": "atleast",  # atleast（至少）/ exact（精确）
+    "ratio": "auto",               # auto = 跟随最大显示屏的比例；或比例 CSV
     "sorting": "favorites",
     "order": "desc",
     "category": "111",
@@ -211,6 +284,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "proxy_url": "",
     # 缓存
     "thumb_cache_mb": 200,
+    # 搜索页缩略图大小：small / medium / large
+    "thumb_size": "medium",
     # 并发数（backlog #19）。默认值对多数网络环境已经合适；
     # 调大要小心 `workers_ui`——它的每个任务都可能解码图片。
     "workers_thumb": 6,            # 缩略图下载并发
@@ -223,8 +298,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "keyword": "",
         "category": "111",
         "resolution": "auto",          # auto / "1920x1080" / "custom"
+        "resolution_mode": "atleast",  # atleast / exact
         "custom_resolution": "",
-        "ratio": "16x9,16x10",
+        "ratio": "auto",               # auto = 跟随最大显示屏的比例
         "sorting": "favorites",
         "order": "desc",
         "only_fresh": False,           # #23 只看未下载
@@ -242,8 +318,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     # 窗口几何（首次为 None，由程序决定）
     "window": {"w": 1440, "h": 900, "x": None, "y": None, "zoomed": False},
-    # 界面版本号：用于把老配置里的窗口尺寸一次性升上来
-    "ui_rev": 2,
+    # 界面版本号：用于把老配置里的窗口尺寸 / 旧默认比例一次性升上来
+    "ui_rev": 3,
 
     # ------------------------------------------------------------ 偏好学习
     # 「随机换一张」出图后弹窗请你打分，用 EWMA 学习各维度偏好，再反过来影响选取。
@@ -274,6 +350,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 而且只在你没有指定关键词时发生——指定了主题却给你一张别的，等于没按你说的做。
     "pref_reuse_p": 0.20,            # 0 = 关掉，只在本地图库挑
     "pref_reuse_min_score": 7.0,     # 复用的最低评分（0-10）
+    # 满分（10 分）壁纸的 tag 属性在搜索打分里的权重倍数上限。
+    # 只在读取时生效：某特征的历史评分里满分占比越高，它在内容分里的权重越接近这个倍数。
+    # 1.0 = 不加权；默认 1.5（满分占比 100% 时 ×1.5）。
+    "pref_favorite_boost": 1.5,
     # 从已下载图库自动挖掘关键词（2026-12-16）。高分图的 tags 与人工维护的
     # `SEARCHABLE_TAGS` 取交集、排除回声/负面标签后，增量并入 `learned_keywords`
     # （与手填的 `default_keyword` 分区，手动词永不被自动删）。
@@ -409,20 +489,30 @@ class Config:
             rev = int(raw.get("ui_rev") or 1)
         except (TypeError, ValueError):
             rev = 1
-        if rev >= 2:
+        if rev >= 3:
             return
-        win = raw.get("window")
-        if not isinstance(win, dict):
-            win = {}
-        try:
-            size = (int(win.get("w") or 0), int(win.get("h") or 0))
-        except (TypeError, ValueError):
-            size = (0, 0)
-        if size == _LEGACY_WINDOW:
-            self._data["window"] = {
-                "w": _CURRENT_WINDOW[0], "h": _CURRENT_WINDOW[1],
-                "x": win.get("x"), "y": win.get("y"), "zoomed": False,
-            }
+        if rev < 2:
+            win = raw.get("window")
+            if not isinstance(win, dict):
+                win = {}
+            try:
+                size = (int(win.get("w") or 0), int(win.get("h") or 0))
+            except (TypeError, ValueError):
+                size = (0, 0)
+            if size == _LEGACY_WINDOW:
+                self._data["window"] = {
+                    "w": _CURRENT_WINDOW[0], "h": _CURRENT_WINDOW[1],
+                    "x": win.get("x"), "y": win.get("y"), "zoomed": False,
+                }
+        # v2 → v3：默认比例改为「自动（跟随最大显示屏）」。
+        # 只迁移**恰好等于旧默认值**的配置，用户手动选过的不动。
+        if raw.get("ratio") == RATIO_OLD_DEFAULT:
+            self._data["ratio"] = RATIO_AUTO
+        view = raw.get("search_view")
+        if isinstance(view, dict) and view.get("ratio") == RATIO_OLD_DEFAULT:
+            merged_view = self._data.get("search_view")
+            if isinstance(merged_view, dict):
+                self._data["search_view"] = {**merged_view, "ratio": RATIO_AUTO}
         self._data["ui_rev"] = DEFAULT_CONFIG["ui_rev"]
         self.save()
 

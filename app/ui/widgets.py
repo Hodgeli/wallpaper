@@ -1,29 +1,31 @@
-"""可复用控件：自适应列数 + 无限滚动的缩略图网格。
+"""可复用控件：等高行缩略图网格（Justified Gallery）。
 
-**这个控件的核心约束是"数据全留、格子回收"**（2026-09-24 起，见
-`docs/fixed-defects.md` D7）：
+**核心约束是"数据全留、格子回收"**（2026-09-24 起，见 `docs/fixed-defects.md` D7）：
 
 * `_items` / `_order` / `_index` / `_photos` / `_downloaded` 是**逻辑数据**，
   一直保留（都是小对象），所以"某张图在不在网格里"永远问得出来；
-* `_cells`（真正的 `Frame` + 3 个 `Label`）**只给视口附近的行建**，滚远了就
-  `destroy()` 掉，滚回来再重建。
+* `_cells`（真正的 `Frame` + 图片 Label + 角标）**只给视口附近的行建**，
+  滚远了就 `destroy()` 掉，滚回来再重建。
 
-为什么非做不可：以前 `_cells` 只增不减，无限滚动到第 N 页就是 N×24 个 widget
-加等量 `PhotoImage`。搜索页是全程序使用频次最高的页面，长滚动之后内存和
-`_relayout()` 的 O(n) 都会咬人。
+布局（2026-12-29 改）：不同比例（横屏 / 竖屏 / 超宽）混排时不再用固定列宽
+的方格——竖屏会缩成一条、超宽上下留大洞。现在按「等高行」排：
+每一行先按目标行高估算宽度，攒满一行后整行等比缩放到容器宽度；最后一行
+不够满就按目标行高左对齐，不强行拉大。图片完整显示、不裁剪。
 
-⚠️ **回收一旦出任何问题就永久退回"全部保留"**（`_recycling = False`）。
-它是省资源的优化，不该成为"页面变空白"的原因——宁可多占内存。
+缩略图本身在解码线程里就按目标槽位尺寸缩放好，并把底部文字条（半透明底 +
+分辨率 · 收藏）直接画进图片里——Tk 的 Label 不支持真半透明，烘焙进图片是最
+稳的做法，也省掉了一个会随布局错位的文字 Label。
 """
 from __future__ import annotations
 
+import os
 import tkinter as tk
 from collections import OrderedDict
 from collections.abc import Callable
 from tkinter import ttk
 from typing import Any
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
 
 from ..config import as_int
 from ..logsetup import get_logger
@@ -43,6 +45,12 @@ LOCAL_SORTS: tuple[tuple[str, str], ...] = (
     ("pixels", "分辨率（像素总数）"),
     ("size", "文件大小"),
 )
+
+# 缩略图大小设置 → 目标行高（像素，100% 缩放下的逻辑值）
+THUMB_TARGET_H: dict[str, int] = {"small": 130, "medium": 170, "large": 220}
+THUMB_GAP = 8
+THUMB_PAD = 6
+THUMB_BORDER = 4          # 2px 选中框 × 2 边
 
 
 def iter_wrapped_hints(root: tk.Misc, exclude: tk.Misc | None = None) -> list[ttk.Label]:
@@ -144,11 +152,7 @@ def placeholder_image(width: int, height: int, color: str) -> Image.Image:
 
 
 def _caption_text(item: dict) -> str:
-    """格子下面那行小字：分辨率 + 收藏数（backlog #16）。
-
-    收藏数是**搜索接口免费返回**的，而挑图时"这张有多少人收藏"是最有用的一个
-    参考量——以前那行只有分辨率，等于没给任何决策信息。
-    """
+    """图片底部文字：分辨率 + 收藏数（backlog #16）。"""
     res = str(item.get("resolution") or "")
     fav = as_int(item.get("favorites"), 0)
     if fav > 0:
@@ -156,19 +160,251 @@ def _caption_text(item: dict) -> str:
     return res
 
 
+# --------------------------------------------------------------------- 等高行布局
+def _item_aspect(item: dict) -> float:
+    """从搜索结果取宽高比；缺失/脏数据时退回 16:9。极端比例夹到 [0.25, 6]。"""
+    try:
+        w = float(item.get("dimension_x") or 0)
+        h = float(item.get("dimension_y") or 0)
+    except (TypeError, ValueError):
+        w = h = 0.0
+    if w <= 0 or h <= 0:
+        text = str(item.get("resolution") or "").strip().lower().replace(" ", "")
+        a, sep, b = text.partition("x")
+        if sep and a.isdigit() and b.isdigit():
+            w, h = float(a), float(b)
+    if w <= 0 or h <= 0:
+        return 16 / 9
+    return max(0.25, min(6.0, w / h))
+
+
+def layout_justified(items: list[dict], width: int, *,
+                     target_h: int = 170,
+                     gap: int = THUMB_GAP,
+                     pad: int = THUMB_PAD,
+                     border: int = THUMB_BORDER) -> tuple[list[dict], int]:
+    """把一串图片排成等高行。返回 `(rows, total_height)`。
+
+    每行是 `{"y", "card_h", "slots": [{"iid", "x", "y", "img_w", "img_h",
+    "card_w", "card_h"}, ...]}`。规则：
+      * 按顺序攒图，估算宽度达到容器可用宽度就收行；
+      * 非最后一行（后面还有图）整行等比缩放铺满可用宽度，行高夹在
+        `[target_h*0.72, target_h*1.35]`，避免某一行特别高或特别矮；
+      * 最后一行如果没攒满，按目标行高左对齐、不拉伸；
+      * 单张极端超宽图单独成行时按可用宽度反算高度，不产生横向溢出。
+    """
+    usable = max(1, int(width) - 2 * int(pad))
+    if usable <= 0 or not items:
+        return [], 0
+    min_h = max(60.0, float(target_h) * 0.72)
+    max_h = max(min_h, float(target_h) * 1.35)
+    rows: list[dict] = []
+    idx = 0
+    y = int(pad)
+    total = len(items)
+    while idx < total:
+        row_items: list[dict] = []
+        aspects: list[float] = []
+        sum_a = 0.0
+        while idx < total:
+            it = items[idx]
+            a = _item_aspect(it)
+            n_next = len(row_items) + 1
+            est_next = ((sum_a + a) * target_h
+                        + border * n_next + gap * (n_next - 1))
+            if row_items and est_next > usable:
+                break
+            row_items.append(it)
+            aspects.append(a)
+            sum_a += a
+            idx += 1
+            est = sum_a * target_h + border * len(row_items) + gap * (len(row_items) - 1)
+            if est >= usable:
+                break
+        n = len(row_items)
+        if n == 0:
+            break
+        est = sum_a * target_h + border * n + gap * (n - 1)
+        # 后面还有图 → 这一行必须拉伸铺满；只有最后一行且没攒满才左对齐
+        full = (idx < total) or (est >= usable)
+        usable_imgs = max(1.0, usable - border * n - gap * (n - 1))
+        if full:
+            h = usable_imgs / sum_a if sum_a > 0 else float(target_h)
+            h = max(min_h, min(max_h, h))
+            if h * sum_a > usable_imgs:
+                h = usable_imgs / sum_a
+        else:
+            h = float(target_h)
+            if h * sum_a > usable_imgs:
+                h = usable_imgs / sum_a
+        img_h = max(1, int(round(h)))
+        widths = [max(1, int(round(img_h * a))) for a in aspects]
+        if full:
+            diff = usable - (sum(widths) + border * n + gap * (n - 1))
+            if diff:
+                step = 1 if diff > 0 else -1
+                order = sorted(range(n), key=lambda i: widths[i], reverse=True)
+                k = 0
+                guard = 0
+                while diff != 0 and guard < n * 8 + 16:
+                    j = order[k % n]
+                    if step < 0 and widths[j] <= 1:
+                        k += 1
+                        guard += 1
+                        continue
+                    widths[j] += step
+                    diff -= step
+                    k += 1
+                    guard += 1
+        slots: list[dict] = []
+        x = int(pad)
+        card_h = img_h + border
+        for it, w in zip(row_items, widths, strict=True):
+            slots.append({
+                "iid": str(it.get("id") or ""),
+                "x": x, "y": y, "img_w": w, "img_h": img_h,
+                "card_w": w + border, "card_h": card_h,
+            })
+            x += w + border + gap
+        rows.append({"y": y, "card_h": card_h, "slots": slots})
+        y += card_h + gap
+    total_h = (y - gap + int(pad)) if rows else 0
+    return rows, total_h
+
+
+# --------------------------------------------------------------------- 缩略图渲染
+_FONT_PATH: str | None = None
+_FONT_CACHE: dict[int, Any] = {}
+
+
+def _thumb_font(size: int):
+    global _FONT_PATH
+    if _FONT_PATH is None:
+        windir = os.environ.get("WINDIR") or r"C:\Windows"
+        _FONT_PATH = ""
+        for name in ("msyh.ttc", "msyhbd.ttc", "simhei.ttf", "arial.ttf"):
+            cand = os.path.join(windir, "Fonts", name)
+            if os.path.isfile(cand):
+                _FONT_PATH = cand
+                break
+    font = _FONT_CACHE.get(size)
+    if font is None:
+        try:
+            font = (ImageFont.truetype(_FONT_PATH, size) if _FONT_PATH
+                    else ImageFont.load_default())
+        except Exception:      # noqa: BLE001 - 字体不可用就退回默认字体
+            font = ImageFont.load_default()
+        _FONT_CACHE[size] = font
+    return font
+
+
+def _hex_rgb(color: str) -> tuple[int, int, int]:
+    text = str(color or "").strip().lstrip("#")
+    if len(text) == 3:
+        text = "".join(ch * 2 for ch in text)
+    if len(text) != 6:
+        return (40, 43, 47)
+    try:
+        return (int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16))
+    except ValueError:
+        return (40, 43, 47)
+
+
+def _fit_text(draw: ImageDraw.ImageDraw, text: str, font: Any,
+              max_width: int) -> str:
+    """把文字截到 max_width 内，末尾加省略号。"""
+    if not text:
+        return ""
+    try:
+        if draw.textlength(text, font=font) <= max_width:
+            return text
+    except Exception:          # noqa: BLE001
+        return text
+    ell = "…"
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        try:
+            fits = draw.textlength(text[:mid] + ell, font=font) <= max_width
+        except Exception:      # noqa: BLE001
+            return text[:mid] + ell
+        if fits:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + ell if lo > 0 else ell
+
+
+def render_thumb(path, width: int, height: int, caption: str,
+                 bg_color: str = "#33373c") -> Image.Image:
+    """解码一张缩略图到精确槽位尺寸，并把底部文字条烘焙进图片。
+
+    底部条用 RGBA 合成实现半透明（约 60% 深色），文字白色；Tk 控件本身
+    做不到真半透明，烘焙进图片最稳。线程安全，可在解码线程里调用。
+    """
+    width = max(1, int(width))
+    height = max(1, int(height))
+    img = Image.open(path)
+    img.draft("RGB", (width * 2, height * 2))
+    img.load()
+    if img.mode not in ("RGB", "RGBA"):
+        img = img.convert("RGB")
+    # 槽位宽高比就是按原图算出来的，用 cover 方式精确填满槽位；缩略图比槽位
+    # 小时也能放大铺满，不留灰边（只裁掉取整造成的 1~2px 误差）。
+    fitted = ImageOps.fit(img, (width, height), method=Image.LANCZOS,
+                          centering=(0.5, 0.5))
+    base = fitted.convert("RGBA")
+    if caption:
+        overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        bar_h = max(18, min(28, int(round(height * 0.15))))
+        draw.rectangle([0, height - bar_h, width, height], fill=(12, 16, 22, 150))
+        size = max(9, min(14, int(round(bar_h * 0.55))))
+        font = _thumb_font(size)
+        max_w = max(1, width - 12)
+        text = caption
+        try:
+            if draw.textlength(text, font=font) > max_w:
+                # 窄竖图放不下「分辨率 · 收藏」：先退成只显示分辨率
+                short = caption.split(" · ")[0].strip()
+                if short and draw.textlength(short, font=font) <= max_w:
+                    text = short
+                else:
+                    text = _fit_text(draw, text, font, max_w)
+        except Exception:      # noqa: BLE001
+            pass
+        try:
+            bbox = draw.textbbox((0, 0), text, font=font)
+            th = bbox[3] - bbox[1]
+            ty = height - bar_h + max(0, (bar_h - th) // 2 - bbox[1])
+        except Exception:      # noqa: BLE001
+            ty = height - bar_h + 2
+
+        def _draw_caption(value: str) -> None:
+            draw.text((6, ty), value, font=font, fill=(255, 255, 255, 235))
+
+        try:
+            _draw_caption(text)
+        except Exception:      # noqa: BLE001 - 字体不支持中文时退回 ASCII 文案
+            try:
+                safe = text.replace("收藏", "fav")
+                safe = safe.encode("ascii", "ignore").decode("ascii").strip()
+                if safe:
+                    _draw_caption(safe)
+            except Exception:  # noqa: BLE001 - 文字画不上也不能让整张缩略图失败
+                pass
+        base = Image.alpha_composite(base, overlay)
+    return base.convert("RGB")
+
+
 class ThumbGrid(ttk.Frame):
-    """缩略图网格：随宽度自适应列数，滚到底自动请求下一页。"""
+    """缩略图网格：等高行自适应布局，滚到底自动请求下一页。"""
 
-    THUMB_W = 240
+    THUMB_W = 240            # 兼容旧引用；实际尺寸由布局决定
     THUMB_H = 135
-    GAP = 8
-
-    # 同时保留多少"活"的格子（按行算），以及视口外上下各多留几行。
-    # 12 行 ≈ 3~4 屏，滚动时不会看到空白；60 个格子对 Tk 来说毫无压力。
+    GAP = THUMB_GAP
     MAX_LIVE_ROWS = 12
     ROW_BUFFER = 2
-    # PhotoImage 的 LRU 上限。一张 240×135 约 130KB，600 张约 78MB。
-    # 回收格子时**不回收图片**（那样滚回去会变空白），但也不能无限攒。
     MAX_PHOTOS = 600
 
     def __init__(self, master: tk.Misc, pal: dict[str, str], *,
@@ -177,47 +413,42 @@ class ThumbGrid(ttk.Frame):
                  on_need_more: Callable[[], None] | None = None,
                  on_hover: Callable[[dict | None], None] | None = None,
                  on_need_photo: Callable[[dict], None] | None = None,
-                 on_context: Callable[[dict], None] | None = None) -> None:
+                 on_context: Callable[[dict], None] | None = None,
+                 thumb_size: str = "medium") -> None:
         super().__init__(master, style="TFrame")
         self.pal = pal
         self.on_select = on_select
         self.on_open = on_open
         self.on_need_more = on_need_more
         self.on_hover = on_hover
-        # 重建的格子如果手上没有这张缩略图，就通过它让宿主去补一张。
-        # 传 None 表示"没有就算了"，格子会先显示占位色块。
         self.on_need_photo = on_need_photo
-        # 右键：宿主负责弹菜单（控件自己不认识"喜欢 / 不喜欢"这些语义）。
         self.on_context = on_context
 
         self._cells: dict[str, dict[str, Any]] = {}
-        # `_all_order` = 加入顺序（**源头**，只增不减）；`_order` = 当前显示顺序
-        # （过滤 + 本地排序之后的结果）。分开存是为了"关掉过滤/换回服务端顺序"
-        # 能原样恢复——直接改 `_order` 就回不去了。
         self._all_order: list[str] = []
         self._order: list[str] = []
         self._index: dict[str, int] = {}
         self._photos: OrderedDict[str, ImageTk.PhotoImage] = OrderedDict()
         self._items: dict[str, dict] = {}
         self._downloaded: set[str] = set()
-        self._cols = 0
         self._selected: str | None = None
-        # 多选（#21）：`_multi` 是全部选中项，`_selected` 是"主选中项"（预览面板看它）
         self._multi: set[str] = set()
-        self._anchor: str | None = None      # Shift 连选的起点
-        # 过滤（#23）与本地排序（#22）
-        #
-        # `_filter` 是**谓词**而不是"要保留的 id 集合"：集合在翻页时会过期
-        # ——新来的图不在集合里，会被整批过滤掉。谓词则天然对新数据也成立。
+        self._anchor: str | None = None
         self._filter: Callable[[dict], bool] | None = None
         self._sort_key = ""
         self._sort_desc = True
         self._loading_more = False
-        self._row_h = 0            # 实测的行高；0 = 还没测出来
-        self._recycling = True     # 回收失败一次就永久关掉，退回"全部保留"
 
-        self._ph_img = placeholder_image(self.THUMB_W, self.THUMB_H, pal["thumb_bg"])
-        self._ph_photo = ImageTk.PhotoImage(self._ph_img)
+        self._target_h = THUMB_TARGET_H.get(str(thumb_size or ""),
+                                            THUMB_TARGET_H["medium"])
+        self._rows_layout: list[dict] = []
+        self._slots: dict[str, dict] = {}
+        self._total_h = 0
+        self._canvas_w = 0
+        self._relayout_job: str | None = None
+        self._cols = 0            # 兼容外部/测试：宽度拿到后至少为 1
+        self._row_h = 0
+        self._recycling = True
 
         self.canvas = tk.Canvas(self, highlightthickness=0, bd=0, bg=pal["bg"])
         self.vbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
@@ -228,15 +459,7 @@ class ThumbGrid(ttk.Frame):
         self.inner = tk.Frame(self.canvas, bg=pal["bg"])
         self._win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
 
-        # 上下两块"留白"，用来在只渲染一部分行的情况下**撑住滚动区域**。
-        # 没有它们的话 grid 会把没有格子的行压成 0 高，滚动条会越滚越短。
-        self._pad_top = tk.Frame(self.inner, bg=pal["bg"], height=0)
-        self._pad_bottom = tk.Frame(self.inner, bg=pal["bg"], height=0)
-        for pad in (self._pad_top, self._pad_bottom):
-            pad.grid_propagate(False)
-
         self.canvas.bind("<Configure>", self._on_canvas_configure)
-        self.inner.bind("<Configure>", self._on_inner_configure)
         self.canvas.bind("<Enter>", self._bind_wheel)
         self.canvas.bind("<Leave>", self._unbind_wheel)
 
@@ -247,6 +470,12 @@ class ThumbGrid(ttk.Frame):
 
     # ------------------------------------------------------------ 数据
     def clear(self) -> None:
+        if self._relayout_job is not None:
+            try:
+                self.after_cancel(self._relayout_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._relayout_job = None
         for iid in list(self._cells):
             self._drop_cell(iid)
         self._all_order.clear()
@@ -259,29 +488,18 @@ class ThumbGrid(ttk.Frame):
         self._multi.clear()
         self._anchor = None
         self._loading_more = False
-        self._row_h = 0
-        for pad in (self._pad_top, self._pad_bottom):
-            try:
-                pad.configure(height=0)
-                pad.grid_forget()
-            except tk.TclError:
-                pass
+        self._rows_layout = []
+        self._slots = {}
+        self._total_h = 0
         try:
+            self.canvas.itemconfigure(self._win, height=1)
+            self.canvas.configure(scrollregion=(0, 0, 0, 0))
             self.canvas.yview_moveto(0)
         except tk.TclError:
             pass
 
     def add_items(self, items: list[dict]) -> list[str]:
-        """追加一批结果，返回新加入的 id 列表。
-
-        **只登记数据，不建格子**——格子交给 `_sync_live_cells()` 按视口位置建，
-        这样"加载了 20 页但只看第 1 页"时不会白建 480 个 widget。
-
-        新来的图**按当前过滤条件**决定进不进 `_order`（"只看未下载"开着时，
-        已下载的直接不显示），但**不重新排序**——排序只在用户主动改排序方式、
-        或重新搜索时生效。否则每翻一页都会把滚到一半的列表重排一遍，
-        用户的滚动位置就废了。
-        """
+        """追加一批结果，返回新加入的 id 列表（只登记数据，格子按视口建）。"""
         new_ids: list[str] = []
         for it in items:
             iid = str(it.get("id") or "")
@@ -293,25 +511,16 @@ class ThumbGrid(ttk.Frame):
             if self._filter is None or self._filter(it):
                 self._index[iid] = len(self._order)
                 self._order.append(iid)
-        if self._cols:
-            self._sync_live_cells()
+        if self._canvas_w:
+            self._relayout_now(invalidate_all=False)
         return new_ids
 
     # ------------------------------------------------------------ 过滤 / 本地排序
     def set_filter(self, keep: Callable[[dict], bool] | None) -> None:
-        """只显示让 `keep(item)` 为真的图；传 None 表示不过滤（#23 的「只看未下载」）。
-
-        收的是**谓词**而不是 id 集合：集合在翻页时会过期（新来的图不在集合里，
-        会被整批滤掉），谓词对新数据天然成立。
-
-        过滤是在 `_all_order` 上做的，所以关掉之后原来那些图原样回来——
-        数据一直留着，只是不进 `_order`。
-        """
         self._filter = keep
         self._rebuild_order()
 
     def set_sort(self, key: str, desc: bool = True) -> None:
-        """本地二次排序（backlog #22）。`key` 为空串 = 回到服务端给的顺序。"""
         self._sort_key = str(key or "")
         self._sort_desc = bool(desc)
         self._rebuild_order()
@@ -320,7 +529,6 @@ class ThumbGrid(ttk.Frame):
         return (self._sort_key, self._sort_desc)
 
     def _sort_value(self, iid: str) -> float:
-        """本地排序的取值。取不到就当 0（沉底），别让一条脏数据把排序搞崩。"""
         item = self._items.get(iid) or {}
         key = self._sort_key
         if key == "favorites":
@@ -330,18 +538,11 @@ class ThumbGrid(ttk.Frame):
         if key == "size":
             return float(as_int(item.get("file_size"), 0))
         if key == "pixels":
-            # 分辨率按**像素总数**比，而不是拿 "5120x1440" 这种字符串比大小
-            # （字符串比的话 "5120x1440" < "3840x2160"，完全反了）
             return float(as_int(item.get("dimension_x"), 0)
                          * as_int(item.get("dimension_y"), 0))
         return 0.0
 
     def _rebuild_order(self) -> None:
-        """按当前过滤 + 排序重算显示顺序，并重建全部格子。
-
-        顺序变了之后"停在原来的滚动位置"已经没有意义（那一屏内容整个换了），
-        所以滚回顶部。
-        """
         ids = [i for i in self._all_order
                if self._filter is None or self._filter(self._items[i])]
         if self._sort_key:
@@ -350,31 +551,68 @@ class ThumbGrid(ttk.Frame):
         self._index = {iid: i for i, iid in enumerate(ids)}
         for iid in list(self._cells):
             self._drop_cell(iid)
-        # 过滤可能把选中的图藏起来 → 顺手清掉失效的选中项
         self._multi &= set(ids)
         if self._selected not in self._multi:
             self._selected = next(iter(self._multi), None)
-        if self._cols:
-            self._sync_live_cells()
+        if self._canvas_w:
+            self._relayout_now(invalidate_all=False)
         try:
             self.canvas.yview_moveto(0)
         except tk.TclError:
             pass
 
     def show_message(self, text: str, color_key: str = "muted") -> None:
-        """在网格中央显示一段提示（无结果 / 错误 / 引导）。"""
         self.empty_label.configure(text=text, fg=self.pal[color_key])
         self.empty_label.place(relx=0.5, rely=0.42, anchor="center")
 
     def hide_message(self) -> None:
         self.empty_label.place_forget()
 
+    # ------------------------------------------------------------ 缩略图渲染接口
+    def slot_size(self, item: dict) -> tuple[int, int]:
+        """这张图在当前布局里的目标图片尺寸（宽, 高）。"""
+        iid = str(item.get("id") or "")
+        slot = self._slots.get(iid)
+        if slot is not None:
+            return int(slot["img_w"]), int(slot["img_h"])
+        w = max(1, int(round(self._target_h * _item_aspect(item))))
+        return w, self._target_h
+
+    def set_thumb_size(self, key: str) -> None:
+        """切换缩略图大小（small/medium/large），立即重排。"""
+        h = THUMB_TARGET_H.get(str(key or ""), THUMB_TARGET_H["medium"])
+        if h == self._target_h:
+            return
+        self._target_h = h
+        try:
+            top = self.canvas.yview()[0]
+        except tk.TclError:
+            top = 0.0
+        self._relayout_now(invalidate_all=True)
+        try:
+            self.canvas.yview_moveto(top)
+        except tk.TclError:
+            pass
+        self._sync_live_cells()
+
     def set_photo(self, image_id: str, image: Image.Image) -> None:
-        """收下一张缩略图。**没有对应格子也照样缓存**（滚回来时要用）。"""
+        """收下一张**已渲染好**的缩略图（尺寸必须匹配当前槽位）。"""
         iid = str(image_id)
+        slot = self._slots.get(iid)
+        if slot is not None:
+            try:
+                size = tuple(image.size)
+            except Exception:      # noqa: BLE001
+                size = None
+            if size is not None and size != (int(slot["img_w"]), int(slot["img_h"])):
+                # 布局在下载期间变了：丢弃旧尺寸，让宿主按新尺寸重渲染
+                item = self._items.get(iid)
+                if item is not None and self.on_need_photo is not None:
+                    self.on_need_photo(item)
+                return
         try:
             photo = ImageTk.PhotoImage(image)
-        except Exception as exc:      # noqa: BLE001 - 单张转换失败不该影响整批
+        except Exception as exc:      # noqa: BLE001
             log.warning("缩略图转成 PhotoImage 失败 %s：%s", iid, exc)
             return
         self._photos[iid] = photo
@@ -389,11 +627,6 @@ class ThumbGrid(ttk.Frame):
                 pass
 
     def mark_downloaded(self, image_id: str, downloaded: bool = True) -> None:
-        """给格子打/撤「已下载」角标。
-
-        状态存在 `_downloaded` 里而不是只画到格子上：格子可能正被回收着，
-        只画上去的话滚回来角标就没了。
-        """
         iid = str(image_id)
         if downloaded:
             self._downloaded.add(iid)
@@ -404,7 +637,7 @@ class ThumbGrid(ttk.Frame):
             return
         try:
             if downloaded:
-                cell["badge"].place(relx=1.0, rely=0.0, anchor="ne", x=-4, y=4)
+                cell["badge"].place(relx=1.0, rely=0.0, anchor="ne", x=-6, y=6)
             else:
                 cell["badge"].place_forget()
         except tk.TclError:
@@ -419,63 +652,148 @@ class ThumbGrid(ttk.Frame):
         return self._items.get(self._selected)
 
     def all_items(self) -> list[dict]:
-        """所有已加载的图（**不管当前过滤 / 排序**），按加入顺序。
-
-        给"只看未下载"算过滤集合用：它要看的正是"哪些已经下载过"，
-        而当前显示集合可能已经被过滤过了。
-        """
         return [self._items[i] for i in self._all_order if i in self._items]
 
     def count(self) -> int:
         return len(self._order)
 
     def loaded_count(self) -> int:
-        """已加载的总数（含被过滤掉的）。状态栏用得上。"""
         return len(self._all_order)
 
-    # ------------------------------------------------------------ 格子生命周期
-    def _row_of(self, iid: str) -> int:
-        cols = max(1, self._cols)
-        return self._index.get(iid, 0) // cols
+    # ------------------------------------------------------------ 布局 / 回收
+    def _relayout_now(self, *, invalidate_all: bool) -> None:
+        if not self._canvas_w:
+            return
+        items = [self._items[i] for i in self._order if i in self._items]
+        rows, total_h = layout_justified(
+            items, self._canvas_w, target_h=self._target_h,
+            gap=THUMB_GAP, pad=THUMB_PAD, border=THUMB_BORDER)
+        new_slots: dict[str, dict] = {}
+        for row in rows:
+            for slot in row["slots"]:
+                iid = slot["iid"]
+                if iid:
+                    new_slots[iid] = slot
+        if invalidate_all:
+            self._photos.clear()
+            for iid in list(self._cells):
+                self._drop_cell(iid)
+        else:
+            # 槽位尺寸变了的图需要重新渲染（例如最后一行被新图撑开）
+            for iid, slot in new_slots.items():
+                old = self._slots.get(iid)
+                if old is not None and (old["img_w"], old["img_h"]) != (
+                        slot["img_w"], slot["img_h"]):
+                    self._photos.pop(iid, None)
+                    if iid in self._cells:
+                        self._drop_cell(iid)
+            for iid in list(self._cells):
+                if iid not in new_slots:
+                    self._drop_cell(iid)
+        self._slots = new_slots
+        self._rows_layout = rows
+        self._total_h = total_h
+        self._cols = max(1, max((len(r["slots"]) for r in rows), default=1))
+        self._row_h = self._target_h + THUMB_BORDER
+        try:
+            self.canvas.itemconfigure(self._win, width=self._canvas_w,
+                                      height=max(1, total_h))
+            self.canvas.configure(
+                scrollregion=(0, 0, self._canvas_w, max(1, total_h)))
+        except tk.TclError:
+            pass
+        self._sync_live_cells()
 
-    def _rows(self) -> int:
-        if not self._cols or not self._order:
-            return 0
-        return (len(self._order) + self._cols - 1) // self._cols
+    def _visible_range(self) -> tuple[int, int]:
+        rows = self._rows_layout
+        if not rows:
+            return (0, -1)
+        try:
+            top, bottom = self.canvas.yview()
+        except tk.TclError:
+            top, bottom = 0.0, 1.0
+        total = max(1, self._total_h)
+        y0 = top * total
+        y1 = bottom * total
+        if y1 - y0 < 1:
+            y1 = y0 + max(1, self.canvas.winfo_height())
+        buf = self._target_h * self.ROW_BUFFER
+        first = last = -1
+        for idx, row in enumerate(rows):
+            ry0 = row["y"]
+            ry1 = ry0 + row["card_h"]
+            if ry1 >= y0 - buf and ry0 <= y1 + buf:
+                if first < 0:
+                    first = idx
+                last = idx
+        if first < 0:
+            first = 0
+            last = min(len(rows) - 1, max(0, self.MAX_LIVE_ROWS - 1))
+        return (first, last)
+
+    def _sync_live_cells(self) -> None:
+        try:
+            self._sync_live_cells_inner()
+        except Exception as exc:      # noqa: BLE001 - 布局失败不该让界面空白
+            log.warning("缩略图格子同步失败：%s", exc)
+
+    def _sync_live_cells_inner(self) -> None:
+        rows = self._rows_layout
+        if not rows or not self._order:
+            for iid in list(self._cells):
+                self._drop_cell(iid)
+            return
+        first, last = self._visible_range()
+        keep: set[str] = set()
+        for idx in range(max(0, first), min(len(rows) - 1, last) + 1):
+            for slot in rows[idx]["slots"]:
+                if slot["iid"]:
+                    keep.add(slot["iid"])
+        for iid in [i for i in self._cells if i not in keep]:
+            self._drop_cell(iid)
+        for iid in keep:
+            if iid not in self._cells:
+                item = self._items.get(iid)
+                if item is not None:
+                    self._make_cell(item, iid)
+            else:
+                self._place_cell(iid)
+
+    def _place_cell(self, iid: str) -> None:
+        slot = self._slots.get(iid)
+        cell = self._cells.get(iid)
+        if slot is None or cell is None:
+            return
+        try:
+            cell["frame"].place(x=slot["x"], y=slot["y"],
+                                width=slot["card_w"], height=slot["card_h"])
+        except tk.TclError:
+            pass
 
     def _make_cell(self, item: dict, iid: str) -> None:
+        slot = self._slots.get(iid)
+        if slot is None:
+            return
         frame = tk.Frame(self.inner, bg=self.pal["panel"],
-                         highlightthickness=2, highlightbackground=self.pal["border"],
+                         highlightthickness=2,
+                         highlightbackground=self.pal["border"],
                          highlightcolor=self.pal["border"], bd=0, cursor="hand2")
-        img_label = tk.Label(frame, image=self._ph_photo, bg=self.pal["thumb_bg"],
-                             bd=0, cursor="hand2")
-        img_label.pack(padx=2, pady=(2, 0))
-
-        caption = tk.Label(
-            frame, text=_caption_text(item),
-            bg=self.pal["panel"], fg=self.pal["muted"],
-            font=theme.font(8), cursor="hand2",
-        )
-        caption.pack(fill="x", pady=(2, 2))
-
+        frame.place(x=slot["x"], y=slot["y"],
+                    width=slot["card_w"], height=slot["card_h"])
+        img_label = tk.Label(frame, bg=self.pal["thumb_bg"], bd=0, cursor="hand2")
+        img_label.pack(fill="both", expand=True)
         badge = tk.Label(frame, text="已下载", bg=self.pal["accent_soft"],
                          fg=self.pal["accent"], font=theme.font(7), padx=4)
-
-        widgets = [frame, img_label, caption, badge]
+        widgets = [frame, img_label, badge]
         for w in widgets:
-            # 单击要把 event 传进去：Ctrl / Shift 的修饰键状态在它身上（#21 多选）
             w.bind("<Button-1>", lambda e, i=iid: self._click(i, e))
             w.bind("<Double-Button-1>", lambda _e, i=iid: self._double(i))
             w.bind("<Button-3>", lambda _e, i=iid: self._context(i))
             w.bind("<Enter>", lambda _e, i=iid: self._hover(i))
             w.bind("<Leave>", lambda _e: self._hover(None))
-
         self._cells[iid] = {
-            "frame": frame, "img_label": img_label,
-            "caption": caption, "badge": badge,
+            "frame": frame, "img_label": img_label, "badge": badge,
         }
-
-        # 重建时把"逻辑状态"补画回去：图、选中框、已下载角标
         photo = self._photos.get(iid)
         if photo is not None:
             try:
@@ -483,12 +801,10 @@ class ThumbGrid(ttk.Frame):
             except tk.TclError:
                 pass
         elif self.on_need_photo is not None:
-            # 图被 LRU 淘汰了（或者这张的缩略图还没到）→ 让宿主去补一张。
-            # 不补的话滚回来的格子会永远停在占位色块上。
             try:
                 self.on_need_photo(item)
             except Exception as exc:      # noqa: BLE001
-                log.debug("请求补缩略图失败 %s：%s", iid, exc)
+                log.debug("请求缩略图失败 %s：%s", iid, exc)
         if iid in self._multi:
             try:
                 frame.configure(highlightbackground=self.pal["accent"])
@@ -496,12 +812,11 @@ class ThumbGrid(ttk.Frame):
                 pass
         if iid in self._downloaded:
             try:
-                badge.place(relx=1.0, rely=0.0, anchor="ne", x=-4, y=4)
+                badge.place(relx=1.0, rely=0.0, anchor="ne", x=-6, y=6)
             except tk.TclError:
                 pass
 
     def _drop_cell(self, iid: str) -> None:
-        """销毁一个格子的 widget，但**不动**它的数据与图片缓存。"""
         cell = self._cells.pop(str(iid), None)
         if cell is None:
             return
@@ -510,138 +825,11 @@ class ThumbGrid(ttk.Frame):
         except tk.TclError:
             pass
 
-    # ------------------------------------------------------------ 回收 / 布局
-    def _sync_live_cells(self) -> None:
-        """按视口位置重建/回收格子。**失败就退回"全部保留"。**"""
-        if not self._cols or not self._order or not self._recycling:
-            return
-        try:
-            self._sync_live_cells_inner()
-        except Exception as exc:      # noqa: BLE001
-            self._recycling = False
-            log.warning("缩略图格子回收失败，本次起改为全部保留（不影响功能）：%s",
-                        exc)
-
-    def _sync_live_cells_inner(self) -> None:
-        rows = self._rows()
-        if rows <= 0:
-            return
-        first, last = self._visible_rows()
-        lo = max(0, first - self.ROW_BUFFER)
-        hi = min(rows - 1, last + self.ROW_BUFFER)
-        # 视口本身比预留窗口还高（超高分辨率 / 窗口最大化）→ 至少铺满视口
-        hi = max(hi, min(rows - 1, lo + self.MAX_LIVE_ROWS - 1))
-
-        keep = set(range(lo, hi + 1))
-        for iid in [i for i in self._cells if self._row_of(i) not in keep]:
-            self._drop_cell(iid)
-        for row in range(lo, hi + 1):
-            start = row * self._cols
-            for idx in range(start, min(start + self._cols, len(self._order))):
-                iid = self._order[idx]
-                if iid not in self._cells:
-                    item = self._items.get(iid)
-                    if item is not None:
-                        self._make_cell(item, iid)
-        self._grid_live_cells()
-
-    def _visible_rows(self) -> tuple[int, int]:
-        """视口当前覆盖到第几行到第几行（0 起，闭区间）。"""
-        rows = self._rows()
-        if rows <= 0:
-            return (0, -1)
-        if self._measure_row_h() <= 0:
-            # 行高还没测出来（还没有任何格子被渲染过）→ 先铺最前面几行
-            return (0, min(rows - 1, self.MAX_LIVE_ROWS - 1))
-        try:
-            top, bottom = self.canvas.yview()
-        except tk.TclError:
-            return (0, min(rows - 1, self.MAX_LIVE_ROWS - 1))
-        # 用比例乘行数，而不是像素除行高：scrollregion 的高度会随留白变化，
-        # 比例换算对"垫了多少"不敏感，少一处会算错的中间量。
-        first = int(top * rows)
-        last = int(bottom * rows)
-        return (max(0, first), min(rows - 1, max(first, last)))
-
-    def _measure_row_h(self) -> int:
-        """实测一行有多高（含行间距）。测不出来返回 0。
-
-        ⚠️ **格子刚建出来时几何还没算过，`winfo_reqheight()` 会返回 1**——
-        所以第一次测不到就 `update_idletasks()` 把几何算出来再试一次。
-        这一步只在 `_row_h` 还是 0 的时候发生（测到一次就缓存住了）。
-
-        实测踩到过：不加这一步的话 `_grid_live_cells()` 会以为"行高未知"，
-        于是一个格子都不摆，搜索页看起来是**一片空白**。
-        """
-        if self._row_h:
-            return self._row_h
-        height = self._probe_row_height()
-        if height <= 0:
-            try:
-                self.update_idletasks()
-            except tk.TclError:
-                return 0
-            height = self._probe_row_height()
-        return height
-
-    def _probe_row_height(self) -> int:
-        """扫一遍现有格子，取第一个能用的高度。没有就 0。"""
-        for cell in self._cells.values():
-            try:
-                height = int(cell["frame"].winfo_reqheight())
-            except tk.TclError:
-                return 0
-            if height > 1:
-                self._row_h = height + self.GAP
-                return self._row_h
-        return 0
-
-    def _grid_live_cells(self) -> None:
-        """把活格子摆到网格上，并用上下留白把没渲染的行"垫"出来。"""
-        if not self._cells or not self._cols:
-            return
-        row_h = self._measure_row_h()
-        lo = min(self._row_of(i) for i in self._cells)
-        hi = max(self._row_of(i) for i in self._cells)
-        rows = self._rows()
-
-        # **无论行高测没测出来，格子都要摆**：不摆就是一片空白。
-        for iid, cell in self._cells.items():
-            idx = self._index.get(iid)
-            if idx is None:
-                continue
-            try:
-                cell["frame"].grid(row=idx // self._cols - lo + 1,
-                                   column=idx % self._cols,
-                                   padx=self.GAP // 2, pady=self.GAP // 2,
-                                   sticky="n")
-            except tk.TclError:
-                continue
-        if row_h <= 0:
-            # 行高还不知道 → 这次先不垫留白（滚动区域会暂时偏短），
-            # 下一次滚动 / Configure 会带着测好的行高再来一次。
-            return
-        try:
-            self._pad_top.configure(height=max(0, lo * row_h))
-            self._pad_top.grid(row=0, column=0,
-                               columnspan=max(1, self._cols), sticky="ew")
-            self._pad_bottom.configure(height=max(0, (rows - hi - 1) * row_h))
-            self._pad_bottom.grid(row=hi - lo + 2, column=0,
-                                  columnspan=max(1, self._cols), sticky="ew")
-        except tk.TclError:
-            pass
-
     # ------------------------------------------------------------ 交互
-    # 修饰键掩码（Tk 的 `event.state`）。只认 Ctrl / Shift，其余位一概忽略。
     _CTRL_MASK = 0x0004
     _SHIFT_MASK = 0x0001
 
     def _click(self, image_id: str, event: tk.Event | None = None) -> None:
-        """单击：普通点 = 单选；`Ctrl` 点 = 加/减选；`Shift` 点 = 从锚点连选。
-
-        多选是为了"批量仅下载"（backlog #21）——搜索页原来是纯单选模型。
-        **选中的集合就是操作目标**，和历史页的约定一致。
-        """
         state = int(getattr(event, "state", 0) or 0)
         if state & self._CTRL_MASK:
             self._toggle_multi(image_id)
@@ -664,11 +852,6 @@ class ThumbGrid(ttk.Frame):
             self.on_hover(self._items.get(image_id) if image_id else None)
 
     def _context(self, image_id: str) -> None:
-        """右键：把这张图交给宿主去弹菜单。
-
-        **不顺手选中它**：选中会触发预览面板去拉原图（10–30MB）。
-        右键只是想快速标一下喜好，不该顺手花掉一次下载。
-        """
         item = self._items.get(image_id)
         if item and self.on_context is not None:
             self.on_context(item)
@@ -694,12 +877,10 @@ class ThumbGrid(ttk.Frame):
         self._paint_selection()
 
     def _range_select(self, anchor: str, image_id: str) -> None:
-        """从锚点到这一张之间全选上（按**当前显示顺序**，不是加入顺序）。"""
         try:
             first = self._order.index(anchor)
             last = self._order.index(str(image_id))
         except ValueError:
-            # 锚点被过滤掉了之类 → 退化成单选，别什么都不做
             self._set_single(image_id)
             return
         lo, hi = (first, last) if first <= last else (last, first)
@@ -708,11 +889,6 @@ class ThumbGrid(ttk.Frame):
         self._paint_selection()
 
     def _paint_selection(self) -> None:
-        """按 `_multi` 重画活格子的边框。
-
-        只在"选中集合变了"时调——它要遍历所有活格子，不该挂在滚动路径上
-        （`_make_cell` 会自己按 `_multi` 画新格子，所以滚动不需要它）。
-        """
         for iid, cell in self._cells.items():
             try:
                 cell["frame"].configure(
@@ -722,11 +898,9 @@ class ThumbGrid(ttk.Frame):
                 continue
 
     def select(self, image_id: str) -> None:
-        """程序化选中（等价于一次普通单击）。"""
         self._set_single(image_id)
 
     def selected_items(self) -> list[dict]:
-        """当前选中的图，**按显示顺序**返回。多选时给批量动作用。"""
         out: list[dict] = []
         for iid in self._order:
             if iid in self._multi:
@@ -744,43 +918,45 @@ class ThumbGrid(ttk.Frame):
         self._anchor = None
         self._paint_selection()
 
+    # ------------------------------------------------------------ 滚动 / 尺寸
     def _on_scroll_set(self, first: str, last: str) -> None:
         self.vbar.set(first, last)
-        # 拖滚动条、滚轮、程序滚动都会走到这里，统一在这里判断
-        # "要不要加载下一页"和"要不要回收/重建格子"
         self._maybe_need_more()
         self._sync_live_cells()
 
     def _on_canvas_configure(self, event: tk.Event) -> None:
+        width = max(1, int(event.width))
+        if width == self._canvas_w:
+            return
+        first = self._canvas_w <= 0
+        self._canvas_w = width
+        if first:
+            self._cols = 1
+            self._relayout_now(invalidate_all=True)
+        else:
+            if self._relayout_job is not None:
+                try:
+                    self.after_cancel(self._relayout_job)
+                except (tk.TclError, ValueError):
+                    pass
+            self._relayout_job = self.after(100, self._relayout_after_resize)
         try:
-            self.canvas.itemconfigure(self._win, width=event.width)
-        except tk.TclError:
-            pass
-        cols = self._compute_cols(event.width)
-        if cols != self._cols:
-            self._cols = cols
-            # 列数一变，每张图的行号全变了 → 现有格子的归属要重新算一遍。
-            # 直接清空重来最省事，而且不会留下"上一轮的格子还挂在那儿"。
-            for iid in list(self._cells):
-                self._drop_cell(iid)
-            self._sync_live_cells()
-        try:
-            self.empty_label.configure(wraplength=max(240, event.width - 80))
+            self.empty_label.configure(wraplength=max(240, width - 80))
         except tk.TclError:
             pass
 
-    def _compute_cols(self, width: int) -> int:
-        usable = max(1, width - 4)
-        return max(1, usable // (self.THUMB_W + self.GAP))
-
-    def _on_inner_configure(self, _event: tk.Event) -> None:
-        # 只按内层 frame 算滚动区域。用 bbox("all") 会把浮在上面的
-        # 欢迎页快捷标签也算进去，导致空网格也冒出滚动条。
+    def _relayout_after_resize(self) -> None:
+        self._relayout_job = None
         try:
-            bbox = self.canvas.bbox(self._win)
-            self.canvas.configure(scrollregion=bbox or (0, 0, 0, 0))
+            top = self.canvas.yview()[0]
+        except tk.TclError:
+            top = 0.0
+        self._relayout_now(invalidate_all=True)
+        try:
+            self.canvas.yview_moveto(top)
         except tk.TclError:
             pass
+        self._sync_live_cells()
 
     def _bind_wheel(self, _event: tk.Event) -> None:
         self.canvas.bind_all("<MouseWheel>", self._on_wheel)
@@ -802,17 +978,11 @@ class ThumbGrid(ttk.Frame):
             _top, bottom = self.canvas.yview()
         except tk.TclError:
             return
-        # 注意不能写成 `bottom < 1.0`：真滚到底时 bottom 恰好是 1.0，
-        # 那个条件会把唯一需要加载的情况排除掉。
         if bottom >= 0.92:
             self.on_need_more()
 
     def _is_scrollable(self) -> bool:
-        """内容比视口高才算"能滚"，否则到底了也不该继续加载。"""
         try:
-            bbox = self.canvas.bbox(self._win)
-            if not bbox:
-                return False
-            return (bbox[3] - bbox[1]) > self.canvas.winfo_height() + 8
+            return self._total_h > self.canvas.winfo_height() + 8
         except tk.TclError:
             return False

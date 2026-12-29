@@ -20,7 +20,9 @@ from typing import Any
 
 from ..config import LOW_SCORE_MAX, Config, as_int
 from ..logsetup import get_logger
+from ..prefs import FAVORITE_SCORE
 from .theme import mono_font, palette
+from .tooltip import Tooltip
 
 log = get_logger("ui.rating")
 
@@ -73,7 +75,9 @@ class RatingDialog(tk.Toplevel):
                  *, on_submit: Any = None, on_close: Any = None,
                  timeout_seconds: int = 60,
                  fit: float | None = None,
-                 can_use_previous: bool = False) -> None:
+                 can_use_previous: bool = False,
+                 mode: str = "rate",
+                 initial_total: float | None = None) -> None:
         super().__init__(master)
         self.record = dict(record or {})
         self.cfg = cfg
@@ -87,9 +91,13 @@ class RatingDialog(tk.Toplevel):
         self._remaining = min(600, max(5, int(timeout_seconds)))
         self._fit = fit
         self._can_use_previous = bool(can_use_previous)
+        # "rerate" = 从历史页重新打分：不自动超时、没有「换回上一张」/低分提示，
+        # 取消不记 skipped。默认 "rate" 是原来的打分窗，行为完全不变。
+        self._rerate = str(mode) == "rerate"
+        self._initial_total = initial_total
         self._quick_scores = parse_quick_scores(cfg.get("pref_quick_scores"))
 
-        self.title("给这张壁纸打分")
+        self.title("重新打分" if self._rerate else "给这张壁纸打分")
         self.resizable(False, False)
         # ⚠️ 只置顶，**不** focus_force()、**不** grab_set()。
         # 你正在全屏应用里工作时被一个打分窗抢走焦点是极其恼人的。
@@ -105,7 +113,8 @@ class RatingDialog(tk.Toplevel):
         # 高度算的位置，变高后底部（也就是按钮行）会被屏幕边缘或任务栏吃掉——
         # 所以每次几何稳定后都夹一次工作区。
         self.after_idle(self._clamp_to_workarea)
-        self._tick()
+        if not self._rerate:
+            self._tick()
 
     # ------------------------------------------------------------ 构建
     def _build(self) -> None:
@@ -133,6 +142,11 @@ class RatingDialog(tk.Toplevel):
             self.record.get("resolution") or "",
             self.record.get("keyword") or "",
         ) if x]
+        if self._rerate and self._initial_total is not None:
+            try:
+                meta_bits.insert(0, f"当前评分 {float(self._initial_total):g} 分")
+            except (TypeError, ValueError):
+                pass
         if meta_bits:
             ttk.Label(outer, text=" · ".join(meta_bits), style="Muted.TLabel",
                       wraplength=WRAP, justify="left").pack(
@@ -199,6 +213,12 @@ class RatingDialog(tk.Toplevel):
                 command=lambda s=score: self._on_quick(s),
             ).pack(side="left", expand=True, fill="x", ipady=5,
                     padx=(0 if i == 0 else 8, 0))
+        # 星标：固定 10 分、不配文案，点一下直接提交（和上面三档一样立即生效）。
+        self.btn_fav = ttk.Button(quick, text="★", width=3,
+                                  command=self._on_favorite)
+        self.btn_fav.pack(side="left", ipady=5, padx=(8, 0))
+        self._tip_fav = Tooltip(self.btn_fav, lambda _e: "特别喜欢（10 分）",
+                                palette=pal)
 
         # 打低分的后果要**先说清楚**（2026-12-10 加）。它会回退桌面 + 删文件，
         # 属于破坏性动作；不说一声就"点一下东西没了"，比多做一步确认更糟。
@@ -272,18 +292,34 @@ class RatingDialog(tk.Toplevel):
         # 挨在一起——手滑点错的代价完全不对等。
         self.btn_prev = ttk.Button(btns, text="换回上一张",
                                    command=self._on_use_previous)
-        self.btn_prev.pack(side="left")
-        if not self._can_use_previous:
-            # 没有可回退的（栈是空的）或者这次根本没动过桌面（「仅下载」），
-            # 就置灰。置灰而不是藏起来：让用户知道有这么一个功能，
-            # 只是现在用不上。
-            self.btn_prev.configure(state="disabled")
+        # 重新打分不涉及"刚换上的这张"，这个破坏性按钮直接不摆出来
+        if not self._rerate:
+            self.btn_prev.pack(side="left")
+            if not self._can_use_previous:
+                # 没有可回退的（栈是空的）或者这次根本没动过桌面（「仅下载」），
+                # 就置灰。置灰而不是藏起来：让用户知道有这么一个功能，
+                # 只是现在用不上。
+                self.btn_prev.configure(state="disabled")
         # 主按钮放**最右**（Windows 上"确认在右、取消在左"的肌肉记忆），
-        # 跳过在它左边。`pack(side="right")` 是先放的靠右，所以顺序要反着写。
+        # 跳过/取消在它左边。`pack(side="right")` 是先放的靠右，所以顺序要反着写。
         ttk.Button(btns, text="保存", style="Accent.TButton",
                    command=self._on_save).pack(side="right")
-        ttk.Button(btns, text="跳过", command=self._on_skip).pack(
-            side="right", padx=(0, 8))
+        if self._rerate:
+            ttk.Button(btns, text="取消", command=self._on_cancel).pack(
+                side="right", padx=(0, 8))
+        else:
+            ttk.Button(btns, text="跳过", command=self._on_skip).pack(
+                side="right", padx=(0, 8))
+
+        # 重新打分：只预填总分，风格 / 主题仍按原规则继承新总分
+        if self._initial_total is not None:
+            try:
+                initial = int(round(float(self._initial_total)))
+            except (TypeError, ValueError):
+                initial = None
+            if initial is not None:
+                self.var_total.set(max(SCORE_MIN, min(SCORE_MAX, initial)))
+                self._on_total_move(None)
 
         self._bind_keys()
 
@@ -330,7 +366,10 @@ class RatingDialog(tk.Toplevel):
         return "break"
 
     def _hotkey_skip(self) -> str:
-        self._on_skip()
+        if self._rerate:
+            self._on_cancel()
+        else:
+            self._on_skip()
         return "break"
 
     def _hotkey_prev(self) -> str:
@@ -531,8 +570,17 @@ class RatingDialog(tk.Toplevel):
         }
         self._finish(skipped=False)
 
+    def _on_favorite(self) -> None:
+        """星标：固定 10 分，点一下直接提交（不走滑块，也不需要文字）。"""
+        self._on_quick(FAVORITE_SCORE)
+
     def _on_skip(self) -> None:
         self._result = {"skipped": True}
+        self._finish(skipped=True)
+
+    def _on_cancel(self) -> None:
+        """重新打分时点「取消」：只关窗，不记 skipped、不改任何统计。"""
+        self._result = {"skipped": True, "cancelled": True}
         self._finish(skipped=True)
 
     def _on_use_previous(self) -> None:
@@ -654,6 +702,47 @@ def prompt_rating(master: tk.Misc, record: dict[str, Any], cfg: Config,
         return dlg
     except Exception as exc:      # noqa: BLE001
         log.error("打分弹窗创建失败，跳过本次打分：%s", exc)
+        return None
+
+
+def prompt_rerate(master: tk.Misc, record: dict[str, Any], cfg: Config,
+                  *, initial_total: float | None = None,
+                  on_submit: Any = None,
+                  on_close: Any = None) -> RatingDialog | None:
+    """从历史页给已下载壁纸重新打分。
+
+    与 `prompt_rating` 的区别：不走 `should_prompt` 的空闲/自动弹窗判断
+    （这是用户主动点的），不自动超时，不提供「换回上一张」，取消不记 skipped。
+    仍然受 `pref_enabled` 和全局单例约束；已有打分窗开着时返回 None。
+    """
+    global _current
+    try:
+        if not cfg.get("pref_enabled", True):
+            return None
+        if _current is not None and _current.winfo_exists():
+            return None
+        fit = None
+        try:
+            from ..prefs import fit_score_cached
+            fit = fit_score_cached(record.get("dimension_x"),
+                                   record.get("dimension_y"),
+                                   str(cfg.get("fill_mode") or "fill"))
+        except Exception:      # noqa: BLE001 - 适配度算不出来就不显示
+            fit = None
+        dlg = RatingDialog(
+            master, record, cfg, on_submit=on_submit, on_close=on_close, fit=fit,
+            timeout_seconds=0, can_use_previous=False,
+            mode="rerate", initial_total=initial_total,
+        )
+        _current = dlg
+        try:
+            dlg.update_idletasks()
+            dlg.lift()
+        except tk.TclError:
+            pass
+        return dlg
+    except Exception as exc:      # noqa: BLE001
+        log.error("重新打分弹窗创建失败：%s", exc)
         return None
 
 

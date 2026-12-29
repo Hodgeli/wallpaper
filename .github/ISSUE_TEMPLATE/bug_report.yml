@@ -5,8 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        贴日志前先看一眼：里面可能有你的 **wallhaven API Key**，请先删掉再贴。
-        使用问题（搜不到图、需要代理、退不回上一张）先看 README 的「常见问题」。
+        贴日志前先看一眼：里面可能有你的 **wallhaven API Key**、本机用户名 / 文件路径、
+        搜索关键词等隐私信息，请先删掉或打码再贴。
+        使用问题先看 README 的「使用」与「开发」说明。
 
   - type: input
     id: version
@@ -73,7 +74,7 @@ body:
     attributes:
       label: 确认
       options:
-        - label: 我看过 README 的「常见问题」，不是已知情况
+        - label: 我看过 README 的使用说明，不是已知情况
           required: true
-        - label: 贴出的日志里没有我的 API Key
+        - label: 贴出的日志里没有我的 API Key、本机用户名 / 路径或不想公开的关键词
           required: true

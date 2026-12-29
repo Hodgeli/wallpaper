@@ -144,14 +144,16 @@ class FakeClient:
         self.detail_calls: list[str] = []
 
     def search(self, keyword: str = "", page: int = 1, *, categories: str | None = None,
-               atleast: str | None = None, ratios: str | None = None,
+               atleast: str | None = None, resolutions: str | None = None,
+               ratios: str | None = None,
                sorting: str | None = None, order: str | None = None,
                color: str | None = None, seed: str | None = None,
                nsfw: bool | None = None, api_key: str | None = None,
                on_wait: Callable[[float, str], None] | None = None) -> dict[str, Any]:
         self.search_calls.append({
             "keyword": keyword, "page": page, "categories": categories,
-            "atleast": atleast, "ratios": ratios, "sorting": sorting,
+            "atleast": atleast, "resolutions": resolutions, "ratios": ratios,
+            "sorting": sorting,
             "order": order, "color": color, "seed": seed, "nsfw": nsfw,
         })
         if self.search_error is not None:

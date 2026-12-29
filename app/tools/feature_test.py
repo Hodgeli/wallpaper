@@ -557,17 +557,17 @@ def test_ui(tmp: Path) -> None:
     check("只有文件列吃剩余空间",
           [c[0] for c in COLUMNS if c[-1]], ["filename"])
 
-    # --- 列顺序（用户定稿）：时间/关键词/分辨率/大小/作者/点赞/浏览/分类/标签/文件
+    # --- 列顺序（用户定稿）：时间/评分/关键词/分辨率/大小/作者/点赞/浏览/分类/标签/文件
     # 取值函数的细节在 unit_test.py 里测（那边不需要开窗口）；这里只管"界面接上了没"
     check("列顺序", list(COLUMN_KEYS),
-          ["time", "keyword", "resolution", "size", "uploader", "favorites",
-           "views", "category", "tags", "filename"])
+          ["time", "rating", "keyword", "resolution", "size", "uploader",
+           "favorites", "views", "category", "tags", "filename"])
     check("文件列在最后（它吃剩余空间，夹在中间会让别的列忽宽忽窄）",
           COLUMN_KEYS[-1], "filename")
     check("表格真的建了这么多列", len(ht.tree["columns"]), len(COLUMN_KEYS))
     check("表头文字对得上",
           [ht.tree.heading(k, "text") for k in COLUMN_KEYS],
-          ["设置时间", "关键词", "分辨率", "大小", "作者", "点赞", "浏览",
+          ["设置时间", "评分", "关键词", "分辨率", "大小", "作者", "点赞", "浏览",
            "分类", "标签", "文件"])
     check("标签列不可排序", "tags" in SORTABLE_KEYS, False)
     check("其它列都可排序",
@@ -578,7 +578,7 @@ def test_ui(tmp: Path) -> None:
     # 表格里真的按新列摆了数据：随便挑一行看"作者"格不是点赞数
     for iid in ht.tree.get_children():
         vals = ht.tree.item(iid, "values")
-        check(f"{iid} 这一行有 10 格", len(vals), len(COLUMN_KEYS))
+        check(f"{iid} 这一行有 11 格", len(vals), len(COLUMN_KEYS))
         break
 
     # 真去拖分隔线没法在测试里做（要鼠标坐标），验"落盘"那一段
@@ -736,7 +736,7 @@ def test_ui(tmp: Path) -> None:
             labels.append(ht.menu_cols.entrycget(i, "label"))
     # 列项是 `✓ 列名`：勾**写进文字**，不用 Tk 的 checkbutton 指示器
     # （Windows 上指示器区太窄，勾会压住中文列名，见 history_tab 顶部注释）。
-    check("「列 ▾」菜单 = 10 个带勾的列名 + 全部显示 + 恢复默认列宽",
+    check("「列 ▾」菜单 = 11 个带勾的列名 + 全部显示 + 恢复默认列宽",
           labels, [f"{COL_MENU_CHECK} {c[1]}" for c in COLUMNS]
           + ["全部显示", "恢复默认列宽"])
     check("菜单项全是 command，没有 checkbutton 指示器",
@@ -764,7 +764,7 @@ def test_ui(tmp: Path) -> None:
           [k for k in COLUMN_KEYS if k not in ("keyword", "favorites", "category")])
     check("**数据列一个都没少**（隐藏只影响显示）",
           list(ht.tree["columns"]), list(COLUMN_KEYS))
-    check("行里仍是完整的 10 格",
+    check("行里仍是完整的 11 格",
           len(ht.tree.item(ht.tree.get_children()[0], "values")), len(COLUMN_KEYS))
     check("隐藏状态落盘", cfg.history_view()["hidden"],
           ["keyword", "favorites", "category"])

@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import subprocess
 from ctypes import wintypes
 from pathlib import Path
+from typing import Any
 
-from .config import FILL_MODES
+from .config import FILL_MODES, RATIO_AUTO, RATIO_OLD_DEFAULT, RATIO_PRESET_VALUES
 from .logsetup import get_logger
 
 log = get_logger("winwall")
@@ -153,29 +155,125 @@ def list_monitors() -> list[dict]:
     return found
 
 
+def _monitor_area(m: dict) -> int:
+    return max(0, int(m.get("width") or 0)) * max(0, int(m.get("height") or 0))
+
+
+def _largest_monitor(monitors: list[dict]) -> dict:
+    """面积最大的显示器；面积相同时优先主屏。"""
+    return max(monitors, key=lambda m: (_monitor_area(m), bool(m.get("primary"))))
+
+
 def max_resolution() -> tuple[int, int]:
-    """所有显示器中最大的宽 × 高——用作 atleast 的默认值。"""
-    monitors = list_monitors()
-    if not monitors:
-        return (_user32.GetSystemMetrics(SM_CXSCREEN),
-                _user32.GetSystemMetrics(SM_CYSCREEN))
-    return (max(m["width"] for m in monitors), max(m["height"] for m in monitors))
+    """最大显示器的实际分辨率（宽, 高）。保留旧名字给调用方兼容。"""
+    return target_resolution("landscape")
 
 
-def auto_resolution_text() -> str:
-    w, h = max_resolution()
+def target_resolution(orientation: str = "landscape",
+                      monitors: list[dict] | None = None) -> tuple[int, int]:
+    """按方向取「自适应」分辨率。
+
+    * `landscape`：优先面积最大的横屏显示器；没有横屏时把最大竖屏显示器宽高互换。
+    * `portrait`：优先面积最大的竖屏显示器；没有竖屏时把最大横屏显示器宽高互换
+      （横屏用户搜竖屏壁纸也能得到一个合理的竖屏下限，如 1920x1080 → 1080x1920）。
+    * `any`（混合比例 / 不限比例）：取各显示器短边的较小值 s，返回 s×s，
+      保证横竖图都不会被 `atleast` 误杀。
+
+    旧实现取「所有显示器最大宽 × 最大高」，横竖屏混用时拼出的下限两边都够不着
+    （例如 1920x1080 + 1080x1920 会变成 1920x1920），这里一并修掉。
+    """
+    mode = str(orientation or "landscape").strip().lower()
+    if mode not in ("landscape", "portrait", "any"):
+        mode = "landscape"
+    mons = list_monitors() if monitors is None else monitors
+    if not mons:
+        w = int(_user32.GetSystemMetrics(SM_CXSCREEN))
+        h = int(_user32.GetSystemMetrics(SM_CYSCREEN))
+        return (w, h)
+    if mode == "any":
+        shorts = [min(int(m.get("width") or 0), int(m.get("height") or 0))
+                  for m in mons if _monitor_area(m) > 0]
+        if not shorts:
+            return (0, 0)
+        side = max(1, min(shorts))
+        return (side, side)
+    want_portrait = mode == "portrait"
+    matching = [
+        m for m in mons
+        if _monitor_area(m) > 0
+        and (int(m["height"]) > int(m["width"])) == want_portrait
+        and int(m["width"]) != int(m["height"])
+    ]
+    m = _largest_monitor(matching) if matching else _largest_monitor(mons)
+    w, h = int(m.get("width") or 0), int(m.get("height") or 0)
+    if w <= 0 or h <= 0 or w == h:
+        return (w, h)
+    if want_portrait:
+        return (w, h) if h > w else (h, w)
+    return (w, h) if w > h else (h, w)
+
+
+def auto_resolution_text(orientation: str = "landscape",
+                         monitors: list[dict] | None = None) -> str:
+    w, h = target_resolution(orientation, monitors)
     return f"{w}x{h}"
 
 
+# 语义更明确的名字（按方向取目标分辨率文本）；旧名字保留给已有调用方。
+target_resolution_text = auto_resolution_text
+
+
+_RATIO_ASPECTS: dict[str, float] = {}
+for _token in RATIO_PRESET_VALUES:
+    _a, _sep, _b = _token.partition("x")
+    if _sep and _a.isdigit() and _b.isdigit() and int(_b) > 0:
+        _RATIO_ASPECTS[_token] = int(_a) / int(_b)
+
+
+def auto_ratio_value(monitors: list[dict] | None = None) -> str:
+    """最大显示器的宽高比对应的 wallhaven 比例值（如 `16x10`）。
+
+    取不到显示器或比例算不出来时退回旧默认 `16x9,16x10`。
+    """
+    try:
+        mons = list_monitors() if monitors is None else monitors
+        if not mons:
+            return RATIO_OLD_DEFAULT
+        m = _largest_monitor(mons)
+        w, h = int(m.get("width") or 0), int(m.get("height") or 0)
+        if w <= 0 or h <= 0:
+            return RATIO_OLD_DEFAULT
+        ar = w / h
+        best = min(_RATIO_ASPECTS,
+                   key=lambda token: abs(math.log(ar / _RATIO_ASPECTS[token])))
+        return best
+    except Exception:             # noqa: BLE001 - 自适应比例失败退回旧默认
+        return RATIO_OLD_DEFAULT
+
+
+def resolve_ratio_value(raw: Any) -> str:
+    """把配置里的 `auto` 解析成具体比例 CSV；其余值原样返回（含空串=不限）。"""
+    if raw is None:
+        return auto_ratio_value()
+    text = str(raw).strip()
+    if text == RATIO_AUTO or not text:
+        return auto_ratio_value() if text == RATIO_AUTO else ""
+    return text
+
+
 def describe_displays() -> str:
-    """给界面用的一行人话描述。"""
+    """给界面用的一行人话描述（含方向与横/竖屏自适应取值）。"""
     monitors = list_monitors()
     parts = []
     for m in monitors:
-        tag = "主屏" if m["primary"] else "副屏"
-        parts.append(f"{tag} {m['width']}x{m['height']}")
-    w, h = max_resolution()
-    return "；".join(parts) + f"　→ 自适应取值 {w}x{h}"
+        w, h = int(m.get("width") or 0), int(m.get("height") or 0)
+        tag = "主屏" if m.get("primary") else "副屏"
+        orient = "竖屏" if h > w else ("方形" if h == w else "横屏")
+        parts.append(f"{tag} {w}x{h}（{orient}）")
+    land = auto_resolution_text("landscape", monitors)
+    port = auto_resolution_text("portrait", monitors)
+    return ("；".join(parts)
+            + f"　→ 自适应：横屏 {land} / 竖屏 {port}")
 
 
 # --------------------------------------------------------------------- 光标在哪块屏

@@ -17,14 +17,15 @@ from ..api import WallpaperError
 from ..config import (
     CATEGORY_CHOICES,
     QUICK_TAGS,
-    RATIO_CHOICES,
-    RESOLUTION_CHOICES,
+    RATIO_AUTO,
+    RATIO_PORTRAIT,
     SORTING_CHOICES,
+    ratio_orientation,
 )
 from ..images import evict_cache, fetch_thumbs
 from ..logsetup import get_logger
 from ..naming import primary_keyword
-from ..prefs import apply_rating
+from ..prefs import FAVORITE_SCORE, apply_rating
 from ..service import (
     download_wallpaper_with_detail,
     random_wallpaper,
@@ -32,10 +33,11 @@ from ..service import (
     split_keywords,
 )
 from ..wallpaper_history import get_history
-from ..winwall import auto_resolution_text, describe_displays
+from ..winwall import describe_displays, resolve_ratio_value, target_resolution_text
+from .filter_widgets import RatioPicker, ResolutionPicker
 from .preview_pane import PreviewPane
 from .rating import parse_quick_scores
-from .widgets import LOCAL_SORTS, ThumbGrid, open_scaled
+from .widgets import LOCAL_SORTS, ThumbGrid, _caption_text, render_thumb
 
 log = get_logger("ui.search")
 
@@ -43,29 +45,13 @@ log = get_logger("ui.search")
 # 而且这个清理丢在工作线程里做，跟界面无关，一分钟一次足够了。
 EVICT_MIN_INTERVAL = 60.0
 
-AUTO_LABEL = "自适应"
-CUSTOM_LABEL = "自定义"
-
 
 def _label_of(mapping: dict[str, Any], value: Any, fallback: str) -> str:
-    """按"值"反查"显示文案"。查不到就用 fallback。
-
-    设置页也有一份同名实现——那边服务的是另一组下拉框，合并反而要把
-    两边的映射表都传进来，不值当。
-    """
+    """按"值"反查"显示文案"。查不到就用 fallback。"""
     for label, val in mapping.items():
         if val == value:
             return label
     return fallback
-
-
-def auto_label() -> str:
-    """自适应的显示文本。
-
-    必须在运行时算：DPI 感知是在 WallpaperPickerApp 构造时才开启的，
-    模块导入阶段算出来的分辨率是错的（会拿到被系统缩放过的值）。
-    """
-    return f"{AUTO_LABEL}（{auto_resolution_text()}）"
 
 
 class SearchTab(ttk.Frame):
@@ -159,6 +145,7 @@ class SearchTab(ttk.Frame):
             on_need_photo=self._ensure_photo,
             # 右键 = 快速标一下喜好（不弹窗、不下载）
             on_context=self._show_thumb_menu,
+            thumb_size=str(self.cfg.get("thumb_size") or "medium"),
         )
         self.grid_view.pack(fill="both", expand=True)
         body.add(grid_wrap, weight=4)
@@ -168,7 +155,10 @@ class SearchTab(ttk.Frame):
         self.menu_thumb.add_command(
             label="♥ 喜欢", command=lambda: self._quick_rate(self._menu_item, "like"))
         self.menu_thumb.add_command(
-            label="✗ 不喜欢",
+            label="★ 特别喜欢",
+            command=lambda: self._quick_rate(self._menu_item, "favorite"))
+        self.menu_thumb.add_command(
+            label="✓ 不喜欢",
             command=lambda: self._quick_rate(self._menu_item, "dislike"))
         self.menu_thumb.add_separator()
         self.menu_thumb.add_command(
@@ -211,30 +201,17 @@ class SearchTab(ttk.Frame):
         ttk.Combobox(row, textvariable=self.var_category, state="readonly", width=8,
                      values=list(CATEGORY_CHOICES)).grid(row=0, column=3, padx=(0, 14))
 
-        ttk.Label(row, text="分辨率").grid(row=0, column=4, **pad)
-        self.var_resolution = tk.StringVar(value=auto_label())
-        self.cmb_resolution = ttk.Combobox(
-            row, textvariable=self.var_resolution, state="readonly", width=14,
-            values=[auto_label()] + RESOLUTION_CHOICES[1:],
-        )
-        self.cmb_resolution.grid(row=0, column=5, padx=(0, 14))
-
-        ttk.Label(row, text="比例").grid(row=0, column=6, **pad)
-        self.var_ratio = tk.StringVar(value="16:9 + 16:10（默认）")
-        ttk.Combobox(row, textvariable=self.var_ratio, state="readonly", width=17,
-                     values=list(RATIO_CHOICES)).grid(row=0, column=7, padx=(0, 14))
-
-        ttk.Label(row, text="排序").grid(row=0, column=8, **pad)
+        ttk.Label(row, text="排序").grid(row=0, column=4, **pad)
         self.var_sorting = tk.StringVar(value="收藏数")
         ttk.Combobox(row, textvariable=self.var_sorting, state="readonly", width=10,
-                     values=list(SORTING_CHOICES)).grid(row=0, column=9, padx=(0, 14))
+                     values=list(SORTING_CHOICES)).grid(row=0, column=5, padx=(0, 14))
 
         self.btn_search = ttk.Button(row, text="搜索", style="Accent.TButton",
                                      command=lambda: self.do_search(reset=True))
-        self.btn_search.grid(row=0, column=10, padx=(0, 8))
+        self.btn_search.grid(row=0, column=6, padx=(0, 8))
 
         self.btn_random = ttk.Button(row, text="随机换一张", command=self.do_random)
-        self.btn_random.grid(row=0, column=11, padx=(0, 8))
+        self.btn_random.grid(row=0, column=7, padx=(0, 8))
 
         # 「换回上一张」是纯本地操作（不联网、不下载），所以上游挂掉时它照样能用——
         # 这也正是它存在的意义：换到一张不喜欢的图，一键退回去。
@@ -245,8 +222,29 @@ class SearchTab(ttk.Frame):
         # 用户点的"换回"里天然含着"那我不要刚下的这张了"。
         self.btn_rollback = ttk.Button(row, text="换回上一张",
                                        command=self.do_rollback)
-        self.btn_rollback.grid(row=0, column=12)
+        self.btn_rollback.grid(row=0, column=8)
 
+        # 第二行：分辨率（模式 + 预置/自定义）与比例（官网全部分组 + 多选）
+        row2 = ttk.Frame(box, style="TFrame")
+        row2.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 4))
+
+        ttk.Label(row2, text="分辨率").grid(row=0, column=0, **pad)
+        self.res_picker = ResolutionPicker(
+            row2, custom_resolver=self.app.ask_custom_resolution,
+            on_change=self._on_resolution_changed)
+        self.res_picker.grid(row=0, column=1, padx=(0, 14))
+
+        ttk.Label(row2, text="比例").grid(row=0, column=2, **pad)
+        self.ratio_picker = RatioPicker(row2, on_change=self._on_ratio_changed)
+        self.ratio_picker.grid(row=0, column=3, padx=(0, 14))
+
+        self.var_portrait = tk.BooleanVar(value=False)
+        self.chk_portrait = ttk.Checkbutton(
+            row2, text="竖屏", variable=self.var_portrait,
+            command=self._on_portrait_toggle)
+        self.chk_portrait.grid(row=0, column=4, padx=(0, 14))
+
+        self._last_non_portrait_ratio = RATIO_AUTO
         self._build_filter_bar_row2(box)
 
         self.lbl_hint = ttk.Label(
@@ -257,17 +255,12 @@ class SearchTab(ttk.Frame):
                   "当前显示器：" + describe_displays()),
             style="Hint.TLabel",
         )
-        self.lbl_hint.grid(row=2, column=0, sticky="w", padx=10, pady=(0, 8))
+        self.lbl_hint.grid(row=3, column=0, sticky="w", padx=10, pady=(0, 8))
 
     def _build_filter_bar_row2(self, box: ttk.Labelframe) -> None:
-        """筛选栏第二行：只看未下载（#23）、本地二次排序（#22）、批量下载（#21）。
-
-        单开一行而不是往第一行里塞：第一行已经有 12 个控件了，再挤会挤成
-        两行乱码。这一行的东西都是"对已加载的结果再加工"，和第一行的
-        "去服务端搜什么"是两回事，分开更清楚。
-        """
+        """筛选栏第三行：只看未下载（#23）、本地二次排序（#22）、批量下载（#21）。"""
         row = ttk.Frame(box, style="TFrame")
-        row.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 4))
+        row.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 4))
 
         # ---- 只看未下载（#23）
         self.var_only_fresh = tk.BooleanVar(value=False)
@@ -298,11 +291,8 @@ class SearchTab(ttk.Frame):
     def restore_filters(self) -> None:
         """把上次用的筛选条件读回来（N15）。
 
-        只认**键**：`category` 存 `"111"`、`resolution` 存 `"auto"` / `"1920x1080"` /
-        `"custom"`，不存显示文案——「自适应（2880x1800）」这种是运行时算出来的，
-        换台机器或改了分辨率就废了。
-
-        任何一项读不出来就保持当前（默认）值，**不让一条脏配置把搜索页带崩**。
+        只认**键**，不存显示文案——「自适应（2880x1800）」这种是运行时算出来的，
+        换台机器或改了分辨率就废了。任何一项读不出来就保持默认值。
         """
         try:
             view = self.cfg.search_view()
@@ -313,23 +303,17 @@ class SearchTab(ttk.Frame):
         label = _label_of(CATEGORY_CHOICES, view.get("category"), "全部")
         self.var_category.set(label)
 
-        res = str(view.get("resolution") or "auto")
-        if res == "auto":
-            self.var_resolution.set(auto_label())
-        elif res == "custom":
-            custom = str(view.get("custom_resolution") or "")
-            if custom:
-                self._custom_resolution = custom
-                self.var_resolution.set(f"{CUSTOM_LABEL}：{custom}")
-            else:
-                self.var_resolution.set(auto_label())
-        elif res in RESOLUTION_CHOICES:
-            self.var_resolution.set(res)
-        else:
-            self.var_resolution.set(auto_label())
+        ratio_raw = view.get("ratio")
+        self.ratio_picker.set_ratio(RATIO_AUTO if ratio_raw is None else ratio_raw)
+        self.res_picker.set_orientation(self.ratio_picker.orientation())
 
-        self.var_ratio.set(_label_of(RATIO_CHOICES, view.get("ratio"),
-                                     "16:9 + 16:10（默认）"))
+        res = str(view.get("resolution") or "auto")
+        if res == "custom":
+            res = str(view.get("custom_resolution") or "auto") or "auto"
+        mode = str(view.get("resolution_mode") or "atleast")
+        self.res_picker.set_resolution(mode, res)
+        self._sync_portrait_check()
+
         self.var_sorting.set(_label_of(
             {k: v[0] for k, v in SORTING_CHOICES.items()},
             view.get("sorting"), "收藏数"))
@@ -350,22 +334,15 @@ class SearchTab(ttk.Frame):
     def _persist_filters(self) -> None:
         """把当前筛选条件写回配置（N15）。失败只记日志——它不影响搜索本身。"""
         try:
-            res_text = self.var_resolution.get()
-            if res_text.startswith(AUTO_LABEL):
-                res_key, custom = "auto", ""
-            elif res_text.startswith(CUSTOM_LABEL):
-                res_key = "custom"
-                custom = getattr(self, "_custom_resolution", "") or ""
-            else:
-                res_key, custom = res_text, ""
             sorting, order = SORTING_CHOICES.get(self.var_sorting.get(),
                                                  ("favorites", "desc"))
             self.cfg.set_search_view(
                 keyword=self.var_keyword.get().strip(),
                 category=CATEGORY_CHOICES.get(self.var_category.get(), "111"),
-                resolution=res_key,
-                custom_resolution=custom,
-                ratio=RATIO_CHOICES.get(self.var_ratio.get(), "16x9,16x10"),
+                resolution=self.res_picker.get_value(),
+                resolution_mode=self.res_picker.get_mode(),
+                custom_resolution="",
+                ratio=self.ratio_picker.get_ratio(),
                 sorting=sorting,
                 order=order,
                 only_fresh=bool(self.var_only_fresh.get()),
@@ -374,6 +351,36 @@ class SearchTab(ttk.Frame):
             )
         except Exception as exc:      # noqa: BLE001
             log.warning("保存搜索页筛选条件失败：%s", exc)
+
+    def _sync_portrait_check(self) -> None:
+        """竖屏快捷开关跟着比例选择走（不触发 command）。"""
+        try:
+            self.var_portrait.set(self.ratio_picker.orientation() == "portrait")
+        except tk.TclError:
+            pass
+
+    def _on_ratio_changed(self) -> None:
+        raw = self.ratio_picker.get_ratio()
+        orientation = self.ratio_picker.orientation()
+        if orientation != "portrait":
+            self._last_non_portrait_ratio = raw
+        self.res_picker.set_orientation(orientation)
+        self._sync_portrait_check()
+        self._persist_filters()
+
+    def _on_resolution_changed(self) -> None:
+        self._persist_filters()
+
+    def _on_portrait_toggle(self) -> None:
+        if self.var_portrait.get():
+            if self.ratio_picker.orientation() != "portrait":
+                self._last_non_portrait_ratio = self.ratio_picker.get_ratio()
+            self.ratio_picker.set_ratio(RATIO_PORTRAIT, notify=True)
+            return
+        restore = self._last_non_portrait_ratio or RATIO_AUTO
+        if ratio_orientation(resolve_ratio_value(restore)) == "portrait":
+            restore = RATIO_AUTO
+        self.ratio_picker.set_ratio(restore, notify=True)
 
     def _local_sort_key(self) -> str:
         """本地排序下拉框的文案 → 键（空串 = 按服务端顺序）。"""
@@ -449,6 +456,13 @@ class SearchTab(ttk.Frame):
         self.var_keyword.set(picked)
         self._program_keywords = {picked} if picked else set()
 
+    def set_thumb_size(self, key: str) -> None:
+        """设置页改了「缩略图大小」后立即生效（不必重启）。"""
+        try:
+            self.grid_view.set_thumb_size(key)
+        except Exception as exc:      # noqa: BLE001
+            log.warning("应用缩略图大小失败：%s", exc)
+
     def _resolve_keyword(self) -> str:
         """搜索前定关键词：框里填了就用它，空着就从「默认关键词」里随机挑一个。
 
@@ -499,16 +513,6 @@ class SearchTab(ttk.Frame):
         self.ui.on("batch_dl_ok", self._on_batch_dl_ok)
         self.ui.on("batch_dl_err", self._on_batch_dl_err)
         self.ent_keyword.bind("<Return>", lambda _e: self.do_search(reset=True))
-        self.cmb_resolution.bind("<<ComboboxSelected>>", self._on_resolution_change)
-
-    def _on_resolution_change(self, _event: tk.Event) -> None:
-        if self.var_resolution.get() == CUSTOM_LABEL:
-            value = self.app.ask_custom_resolution()
-            if value:
-                self._custom_resolution = value
-                self.var_resolution.set(f"{CUSTOM_LABEL}：{value}")
-            else:
-                self.var_resolution.set(auto_label())
 
     # ================================================================= 欢迎页
     def show_welcome(self) -> None:
@@ -562,20 +566,19 @@ class SearchTab(ttk.Frame):
 
     # ================================================================= 搜索
     def _current_filters(self) -> dict[str, Any]:
-        res_raw = self.var_resolution.get()
-        if res_raw.startswith(AUTO_LABEL):
-            atleast = auto_resolution_text()
-        elif res_raw.startswith(CUSTOM_LABEL):
-            atleast = getattr(self, "_custom_resolution", None) or auto_resolution_text()
-        else:
-            atleast = res_raw
-
+        mode = self.res_picker.get_mode()
+        value = self.res_picker.get_value()
+        ratios = self.ratio_picker.resolved_ratio()
+        if value == "auto":
+            value = target_resolution_text(ratio_orientation(ratios))
         sorting, order = SORTING_CHOICES[self.var_sorting.get()]
         return {
             "keyword": self.var_keyword.get().strip(),
             "categories": CATEGORY_CHOICES[self.var_category.get()],
-            "atleast": atleast,
-            "ratios": RATIO_CHOICES[self.var_ratio.get()],
+            "resolution_mode": mode,
+            "atleast": value if mode == "atleast" else "",
+            "resolutions": value if mode == "exact" else "",
+            "ratios": ratios,
             "sorting": sorting,
             "order": order,
         }
@@ -647,6 +650,7 @@ class SearchTab(ttk.Frame):
                 page=page,
                 categories=filters["categories"],
                 atleast=filters["atleast"],
+                resolutions=filters.get("resolutions"),
                 ratios=filters["ratios"],
                 sorting=filters["sorting"],
                 order=filters["order"],
@@ -760,6 +764,16 @@ class SearchTab(ttk.Frame):
     def _load_photos(self, items: list[dict]) -> None:
         if not items:
             return
+        # 目标尺寸必须在进入工作线程前快照：等高行布局会根据窗口宽度变化，
+        # 渲染时若尺寸已过期，`ThumbGrid.set_photo` 会丢弃并重新请求。
+        sizes = {str(it.get("id") or ""): self.grid_view.slot_size(it)
+                 for it in items}
+        bg = self.grid_view.pal["thumb_bg"]
+
+        def _decode(item: dict, path: Any) -> Any:
+            iid = str(item.get("id") or "")
+            w, h = sizes.get(iid) or self.grid_view.slot_size(item)
+            return render_thumb(path, w, h, _caption_text(item), bg)
 
         def _job() -> None:
             fetch_thumbs(
@@ -767,7 +781,7 @@ class SearchTab(ttk.Frame):
                 on_done=lambda iid, img, err: self.ui.post("thumb", iid, img, err),
                 # 解码交给工作线程：一页 24 张缩略图几乎同时到达，主线程逐张做
                 # LANCZOS 缩放会连着卡好几百毫秒，滚动时手感很差
-                decode=lambda p: open_scaled(p, ThumbGrid.THUMB_W, ThumbGrid.THUMB_H),
+                decode_item=_decode,
             )
 
         self.ui.run_bg(_job, on_error="thumb_batch_err")
@@ -840,7 +854,7 @@ class SearchTab(ttk.Frame):
         }
 
     def _quick_rate(self, item: dict | None, kind: str) -> None:
-        """一键记一条评分（右键菜单 / 预览面板的 ♥ ✗），不弹窗、不下载。
+        """一键记一条评分（右键菜单 / 预览面板的 ♥ ★ ✓），不弹窗、不下载。
 
         2026-09-24 加（见 docs/fixed-defects.md 的 N7）。打分系统真正的瓶颈是
         **样本量**：冷启动要 15 次、完全放开要 40 次有效评分，而打分原本只在
@@ -849,7 +863,7 @@ class SearchTab(ttk.Frame):
 
         分数取设置页的「快捷打分三档」（默认 2/5/8）：喜欢取最高那档、不喜欢取
         最低那档——和打分窗上那三个大按钮是**同一套刻度**，不然学出来的偏好会
-        自相矛盾。
+        自相矛盾。★ 特别喜欢固定 10 分（不随三档配置变）。
         """
         if not item:
             return
@@ -861,7 +875,12 @@ class SearchTab(ttk.Frame):
             return
 
         low, _mid, high = parse_quick_scores(self.cfg.get("pref_quick_scores"))
-        score = high if kind == "like" else low
+        if kind == "favorite":
+            score = FAVORITE_SCORE
+        elif kind == "like":
+            score = high
+        else:
+            score = low
         if not apply_rating(self._search_item_record(item), {"total": score},
                             self.cfg):
             self.app.set_status("标记失败（详情见日志）", "warn")
@@ -869,7 +888,7 @@ class SearchTab(ttk.Frame):
         self._quick_rated[iid] = score
         if self._selected and str(self._selected.get("id")) == iid:
             self.preview.set_rated(score)
-        word = "喜欢" if kind == "like" else "不喜欢"
+        word = {"like": "喜欢", "favorite": "特别喜欢"}.get(kind, "不喜欢")
         self.app.set_status(f"已记录：{word}（{score:g} 分）—— 下次会更懂你", "ok")
         log.info("搜索页快捷评分：%s → %s（%g 分）", iid, word, score)
 

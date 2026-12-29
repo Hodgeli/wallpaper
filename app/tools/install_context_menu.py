@@ -97,7 +97,7 @@ def find_exe(explicit: str | None) -> Path:
         return cand
     raise SystemExit(
         f"!! 找不到 {cand}\n"
-        "   先打包（见 README「重新打包」），或用 --exe 指定 exe 的路径。"
+        "   先打包（见 CONTRIBUTING.md「本地打包 exe」），或用 --exe 指定 exe 的路径。"
     )
 
 

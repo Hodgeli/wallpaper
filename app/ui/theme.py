@@ -71,6 +71,76 @@ def palette(mode: str | None = None) -> dict[str, str]:
     return DARK if mode == "dark" else LIGHT
 
 
+def _check_indicator_images(root: tk.Misc, pal: dict[str, str]) -> dict[str, object]:
+    """画四张复选框指示器图片：未选/已选 × 正常/禁用。
+
+    Tk 的 clam 主题自带的已选指示器是一个小叉叉（✗），在配置页里看起来像
+    "没勾上"。这里改用 Pillow 画方框 + 对勾（✓），再交给 ttk 的 image element。
+    4 倍超采样后缩小，避免锯齿。
+    """
+    from PIL import Image, ImageDraw, ImageTk
+
+    scale, width_px, height_px = 4, 20, 16
+
+    def make(checked: bool, disabled: bool):
+        img = Image.new("RGBA", (width_px * scale, height_px * scale), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        border = pal["muted"] if disabled else pal["border"]
+        fill = pal["panel_alt"] if disabled else pal["entry_bg"]
+        # 方框占左侧 16x16，右边留 4px 透明空隙当指示器与文字的间距
+        box = [1 * scale, 1 * scale, 15 * scale, 15 * scale]
+        draw.rounded_rectangle(box, radius=3 * scale, fill=fill, outline=border,
+                               width=int(1.5 * scale))
+        if checked:
+            mark = pal["muted"] if disabled else pal["accent"]
+            pts = [(4.2 * scale, 8.4 * scale),
+                   (7.0 * scale, 11.2 * scale),
+                   (11.8 * scale, 4.8 * scale)]
+            width = int(2.2 * scale)
+            draw.line(pts, fill=mark, width=width, joint="curve")
+            r = width / 2
+            for x, y in (pts[0], pts[-1]):
+                draw.ellipse([x - r, y - r, x + r, y + r], fill=mark)
+        small = img.resize((width_px, height_px), Image.LANCZOS)
+        return ImageTk.PhotoImage(small, master=root)
+
+    return {
+        "off": make(False, False),
+        "on": make(True, False),
+        "off_dis": make(False, True),
+        "on_dis": make(True, True),
+    }
+
+
+def _install_check_indicator(style: ttk.Style, root: tk.Misc,
+                             pal: dict[str, str]) -> None:
+    """把 TCheckbutton 的指示器换成自定义对勾图片（按浅/深色各建一次）。"""
+    name = "AppDark.Checkbutton.indicator" if pal is DARK else "AppLight.Checkbutton.indicator"
+    if name not in style.element_names():
+        imgs = _check_indicator_images(root, pal)
+        # 更具体的状态（禁用+选中）放前面，避免先匹配到普通的"选中"
+        style.element_create(
+            name, "image",
+            imgs["off"],
+            ("disabled", "selected", imgs["on_dis"]),
+            ("selected", imgs["on"]),
+            ("disabled", imgs["off_dis"]),
+        )
+        # PhotoImage 必须留引用，否则被 GC 后图片消失
+        _INDICATOR_IMAGES[name] = tuple(imgs.values())
+    style.layout("TCheckbutton", [
+        ("Checkbutton.padding", {"sticky": "nswe", "children": [
+            (name, {"side": "left", "sticky": ""}),
+            ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
+                ("Checkbutton.label", {"sticky": "nswe"}),
+            ]}),
+        ]}),
+    ])
+
+
+_INDICATOR_IMAGES: dict[str, tuple] = {}
+
+
 def apply_theme(root: tk.Misc, mode: str | None = None) -> dict[str, str]:
     """给整个应用套上配色，返回所用色板。"""
     pal = palette(mode)
@@ -135,6 +205,7 @@ def apply_theme(root: tk.Misc, mode: str | None = None) -> dict[str, str]:
     style.configure("TCheckbutton", background=pal["bg"], foreground=pal["fg"],
                     focuscolor=pal["accent"])
     style.map("TCheckbutton", background=[("active", pal["bg"])])
+    _install_check_indicator(style, root, pal)
 
     style.configure("TNotebook", background=pal["bg"], bordercolor=pal["border"],
                     tabmargins=(6, 6, 6, 0))

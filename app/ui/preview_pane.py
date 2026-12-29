@@ -184,7 +184,12 @@ class PreviewPane(ttk.Frame):
                                    command=lambda: self._emit_rate("like"),
                                    state="disabled")
         self.btn_like.pack(side="left")
-        self.btn_dislike = ttk.Button(rate_row, text="✗ 不喜欢", width=9,
+        # ★ 特别喜欢：固定 10 分，只显示星标
+        self.btn_fav = ttk.Button(rate_row, text="★", width=3,
+                                  command=lambda: self._emit_rate("favorite"),
+                                  state="disabled")
+        self.btn_fav.pack(side="left", padx=(6, 0))
+        self.btn_dislike = ttk.Button(rate_row, text="✓ 不喜欢", width=9,
                                       command=lambda: self._emit_rate("dislike"),
                                       state="disabled")
         self.btn_dislike.pack(side="left", padx=(6, 0))
@@ -265,15 +270,18 @@ class PreviewPane(ttk.Frame):
             text=f"已下载：{downloaded_name}" if downloaded_name else "")
         state = "normal" if iid else "disabled"
         for btn in (self.btn_apply, self.btn_download, self.btn_popout,
-                    self.btn_like, self.btn_dislike):
+                    self.btn_like, self.btn_fav, self.btn_dislike):
             btn.configure(state=state)
         # 换了一张图 → "已标记"的显示要清掉（调用方紧接着会用 `set_rated()` 补上
         # 这张的真实状态，见 `search_tab.select_item`）。
         self.lbl_rated.configure(text="")
 
-        # 先用 thumbs.large 立刻出图，再在后台把原图换上来
-        thumb_url = ((item.get("thumbs") or {}).get("large")
-                     or (item.get("thumbs") or {}).get("small") or "")
+        # 先用保持原始比例的 thumbs.original 立刻出图，再在后台把原图换上来。
+        # 不能用 thumbs.large/small：它们是 16:9 裁剪图，竖屏/超宽会先显示成
+        # 被放大的裁剪块，等原图到了才跳回正确比例。
+        thumbs = item.get("thumbs") or {}
+        thumb_url = (thumbs.get("original") or thumbs.get("large")
+                     or thumbs.get("small") or "")
         if thumb_url and iid:
             self.ui.run_bg(self._thumb_job(iid, thumb_url),
                            on_ok="preview_thumb", on_error="preview_thumb_err")
@@ -311,7 +319,7 @@ class PreviewPane(ttk.Frame):
         self.lbl_rated.configure(text="")
         self.set_quality(QUALITY_HINT)
         for btn in (self.btn_apply, self.btn_download, self.btn_popout,
-                    self.btn_like, self.btn_dislike):
+                    self.btn_like, self.btn_fav, self.btn_dislike):
             btn.configure(state="disabled")
 
     def _emit_rate(self, kind: str) -> None:
@@ -331,10 +339,12 @@ class PreviewPane(ttk.Frame):
                 self.lbl_rated.configure(text="")
                 state = "normal" if self._iid else "disabled"
                 self.btn_like.configure(state=state)
+                self.btn_fav.configure(state=state)
                 self.btn_dislike.configure(state=state)
             else:
                 self.lbl_rated.configure(text=f"已标记 {score:g} 分")
                 self.btn_like.configure(state="disabled")
+                self.btn_fav.configure(state="disabled")
                 self.btn_dislike.configure(state="disabled")
         except tk.TclError:
             pass

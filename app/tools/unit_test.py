@@ -1664,14 +1664,14 @@ def test_history_cells() -> None:
     )
 
     check("列顺序（用户定稿）", list(COLUMN_KEYS),
-          ["time", "keyword", "resolution", "size", "uploader", "favorites",
-           "views", "category", "tags", "filename"])
-    # 默认窗口宽度下 10 列必须塞得下——塞不下用户就得横向滚动才能看到「文件」列，
+          ["time", "rating", "keyword", "resolution", "size", "uploader",
+           "favorites", "views", "category", "tags", "filename"])
+    # 默认窗口宽度下 11 列必须塞得下——塞不下用户就得横向滚动才能看到「文件」列，
     # 而"内容看不见"这件事在 Treeview 里没有任何提示（只有一条不显眼的滚动条）。
     # 加列的时候这条会立刻拦下来。
     _win_w = int(DEFAULT_CONFIG["window"]["w"])
     _chrome = 12 * 2 + 20          # 左右留白 + 竖向滚动条
-    check(f"默认窗口宽 {_win_w} 下 10 列塞得下（不用横向滚动）",
+    check(f"默认窗口宽 {_win_w} 下 11 列塞得下（不用横向滚动）",
           sum(c[2] for c in COLUMNS) + 108 <= _win_w - _chrome, True)
     check("每个列 key 都有取值函数",
           [k for k in COLUMN_KEYS if k not in CELL_FMT], [])
@@ -1691,36 +1691,41 @@ def test_history_cells() -> None:
     vals = row_values(full, exists=True)
     check("一行格数 == 列数（改列不会漏改行）", len(vals), len(COLUMN_KEYS))
     check("时间格", vals[0], "2026-09-20 10:00")
-    check("关键词格", vals[1], "forest")
-    check("分辨率格", vals[2], "3840x2160")
-    check("大小格", vals[3], "1.00 MB")
-    check("作者格", vals[4], "someone")
-    check("点赞格带千分位", vals[5], "1,234")
-    check("浏览格带千分位", vals[6], "98,765")
-    check("分类格翻成中文", vals[7], "动漫")
-    check("标签格只显示个数", vals[8], "3 个标签")
-    check("文件格", vals[9], "f.jpg")
-    check("文件丢了会标出来", row_values(full, exists=False)[9], "[已丢失] f.jpg")
+    check("评分格：没打过分显示占位符", vals[1], DASH)
+    check("关键词格", vals[2], "forest")
+    check("分辨率格", vals[3], "3840x2160")
+    check("大小格", vals[4], "1.00 MB")
+    check("作者格", vals[5], "someone")
+    check("点赞格带千分位", vals[6], "1,234")
+    check("浏览格带千分位", vals[7], "98,765")
+    check("分类格翻成中文", vals[8], "动漫")
+    check("标签格只显示个数", vals[9], "3 个标签")
+    check("文件格", vals[10], "f.jpg")
+    check("文件丢了会标出来", row_values(full, exists=False)[10], "[已丢失] f.jpg")
+    check("评分格显示分数", row_values({"id": "r", "_rating": {"total": 8.0}},
+                                       exists=True)[1], "8")
+    check("满分评分格带星标", row_values({"id": "r", "_rating": {"total": 10.0}},
+                                         exists=True)[1], "10 ★")
 
     check("缺字段一律显示占位符", list(row_values({"id": "e"}, exists=True)),
           [DASH] * len(COLUMN_KEYS))
     check("占位符是全角破折号", DASH, "—")
 
     # 计数列：**"0 个赞"和"不知道几个赞"必须分开**
-    check("favorites=0 显示 0", row_values({"favorites": 0}, exists=True)[5], "0")
+    check("favorites=0 显示 0", row_values({"favorites": 0}, exists=True)[6], "0")
     check("views 缺字段显示占位符（老记录没存过）",
-          row_values({"favorites": 0}, exists=True)[6], DASH)
-    check("views=0 也显示 0", row_values({"views": 0}, exists=True)[6], "0")
-    check("计数支持字符串数字", row_values({"views": "1234"}, exists=True)[6], "1,234")
-    check("计数是垃圾值时当 0", row_values({"views": "很多"}, exists=True)[6], "0")
+          row_values({"favorites": 0}, exists=True)[7], DASH)
+    check("views=0 也显示 0", row_values({"views": 0}, exists=True)[7], "0")
+    check("计数支持字符串数字", row_values({"views": "1234"}, exists=True)[7], "1,234")
+    check("计数是垃圾值时当 0", row_values({"views": "很多"}, exists=True)[7], "0")
 
     # 标签列
     check("tags 是脏数据（字符串）时不当成列表遍历",
-          row_values({"tags": "nature"}, exists=True)[8], DASH)
+          row_values({"tags": "nature"}, exists=True)[9], DASH)
     check("tags 里混空串只算有内容的",
-          row_values({"tags": ["a", "", None, "  "]}, exists=True)[8], "1 个标签")
+          row_values({"tags": ["a", "", None, "  "]}, exists=True)[9], "1 个标签")
     check("tags 是空列表显示占位符",
-          row_values({"tags": []}, exists=True)[8], DASH)
+          row_values({"tags": []}, exists=True)[9], DASH)
 
     # 提示框里的标签列表：分隔符用顿号（标签本身可能含逗号），**后面跟一个空格**
     # ——Tk 的 wraplength 只在空白处折行，不加空格会从词中间硬断（实测
@@ -1734,33 +1739,33 @@ def test_history_cells() -> None:
     check("标签列表只有一项时没有分隔符", format_tag_list(["a"]), "a")
     check("标签列表为空时是空串", format_tag_list([]), "")
     check("标签个数用 tag_names 数（跟提示里的数一致）",
-          row_values({"tags": ["a", "", "b"]}, exists=True)[8],
+          row_values({"tags": ["a", "", "b"]}, exists=True)[9],
           f"{len(tag_names(['a', '', 'b']))} 个标签")
 
     # 分类列
     check("分类三个都在", sorted(CATEGORY_LABELS), ["anime", "general", "people"])
-    check("分类大小写都认", row_values({"category": "ANIME"}, exists=True)[7], "动漫")
+    check("分类大小写都认", row_values({"category": "ANIME"}, exists=True)[8], "动漫")
     check("认不出来的分类原样显示（别吞掉新分类）",
-          row_values({"category": "space"}, exists=True)[7], "space")
+          row_values({"category": "space"}, exists=True)[8], "space")
     check("分类两边有空格也认",
-          row_values({"category": " anime "}, exists=True)[7], "动漫")
+          row_values({"category": " anime "}, exists=True)[8], "动漫")
 
     # 文件列
     check("没有 filename 时退回 path 的文件名",
-          row_values({"path": "D:/x/y/z.png"}, exists=True)[9], "z.png")
+          row_values({"path": "D:/x/y/z.png"}, exists=True)[10], "z.png")
     check("连 path 都没有时显示占位符",
-          row_values({"id": "e"}, exists=True)[9], DASH)
+          row_values({"id": "e"}, exists=True)[10], DASH)
 
     # ---------------------------------------------------------------- 分组行
     gvals = group_row_values([{"file_size": 1048576}, {"file_size": 1048576}],
                              "▾ forest")
     check("分组行格数 == 列数", len(gvals), len(COLUMN_KEYS))
     check("分组行条数格", gvals[0], "共 2 张")
-    check("分组行关键词格", gvals[1], "▾ forest")
-    check("分组行总大小格", gvals[3], "2.0 MB")
+    check("分组行关键词格", gvals[2], "▾ forest")
+    check("分组行总大小格", gvals[4], "2.0 MB")
     check("分组行其余格留空（聚合值语义有歧义，不给数）",
-          [gvals[i] for i in (2, 4, 5, 6, 7, 8, 9)], [""] * 7)
-    check("空组也不炸", group_row_values([], "▾ x")[3], "0.0 MB")
+          [gvals[i] for i in (1, 3, 5, 6, 7, 8, 9, 10)], [""] * 8)
+    check("空组也不炸", group_row_values([], "▾ x")[4], "0.0 MB")
 
     # ---------------------------------------------------------------- 排序取值
     check("按点赞排（数字，不是字符串）",
@@ -2541,7 +2546,8 @@ def test_prefs(tmp: Path) -> None:
                 "pref_temp", "pref_floor", "pref_min_idf_images",
                 "pref_idf_cutoff", "pref_w_theme", "pref_w_style",
                 "pref_w_resolution", "pref_w_color", "pref_w_category",
-                "pref_ask_timeout", "pref_quick_scores",
+                "pref_ask_timeout", "pref_quick_scores", "pref_favorite_boost",
+                "resolution_mode", "thumb_size",
                 "pref_explore_p", "pref_explore_cooldown",
                 "pref_decay_mode", "pref_half_life_count",
                 "workers_thumb", "workers_ui", "search_view",

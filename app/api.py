@@ -206,6 +206,7 @@ class WallhavenClient:
         *,
         categories: str | None = None,
         atleast: str | None = None,
+        resolutions: str | None = None,
         ratios: str | None = None,
         sorting: str | None = None,
         order: str | None = None,
@@ -227,9 +228,21 @@ class WallhavenClient:
         use_nsfw = self.cfg.get("nsfw") if nsfw is None else nsfw
         params["purity"] = "111" if use_nsfw else "100"
 
-        res = atleast if atleast is not None else self.cfg.get("resolution")
-        if res and res != "auto":
-            params["atleast"] = res
+        # 精确分辨率（官网 Exactly 模式）用 `resolutions`，最低分辨率用 `atleast`；
+        # 两者互斥。调用方显式传哪个就用哪个；都没传时按配置的 resolution_mode 回落。
+        if resolutions:
+            params["resolutions"] = str(resolutions)
+        elif atleast is not None:
+            if atleast and atleast != "auto":
+                params["atleast"] = str(atleast)
+        else:
+            res = self.cfg.get("resolution")
+            if res and res != "auto":
+                mode = str(self.cfg.get("resolution_mode") or "atleast").strip().lower()
+                if mode == "exact":
+                    params["resolutions"] = str(res)
+                else:
+                    params["atleast"] = str(res)
 
         rat = ratios if ratios is not None else self.cfg.get("ratio")
         if rat:

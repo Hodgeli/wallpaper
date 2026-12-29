@@ -56,6 +56,13 @@ class ZoomCanvas(tk.Canvas):
         self._src = image
         if reset_view:
             self._zoom = 1.0
+            # 换图前调用方通常刚改过标题/信息文字，画布高度可能还没重新布局。
+            # 不先跑一遍 idle 几何，`_recompute_fit()` 会按旧高度算，图会先显示成
+            # 放大/裁切的样子，等 Configure 事件到了才跳回正确比例（肉眼可见的一闪）。
+            try:
+                self.update_idletasks()
+            except tk.TclError:
+                pass
             self._recompute_fit()
             self._center()
         self._render(final=True)
