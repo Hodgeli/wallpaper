@@ -71,16 +71,20 @@ def palette(mode: str | None = None) -> dict[str, str]:
     return DARK if mode == "dark" else LIGHT
 
 
-def _check_indicator_images(root: tk.Misc, pal: dict[str, str]) -> dict[str, object]:
+def _check_indicator_images(root: tk.Misc, pal: dict[str, str],
+                            scale: float = 1.0) -> dict[str, object]:
     """画四张复选框指示器图片：未选/已选 × 正常/禁用。
 
     Tk 的 clam 主题自带的已选指示器是一个小叉叉（✗），在配置页里看起来像
     "没勾上"。这里改用 Pillow 画方框 + 对勾（✓），再交给 ttk 的 image element。
-    4 倍超采样后缩小，避免锯齿。
+    4 倍超采样后缩小，避免锯齿。`scale` 用于高 DPI 弹窗按目标屏等比放大，
+    默认 1.0 时与主窗口完全一致。
     """
     from PIL import Image, ImageDraw, ImageTk
 
-    scale, width_px, height_px = 4, 20, 16
+    factor = max(1.0, float(scale))
+    width_px, height_px = int(round(20 * factor)), int(round(16 * factor))
+    scale = int(round(4 * factor))
 
     def make(checked: bool, disabled: bool):
         img = Image.new("RGBA", (width_px * scale, height_px * scale), (0, 0, 0, 0))

@@ -284,6 +284,265 @@ class _POINT(ctypes.Structure):
 MONITOR_DEFAULTTONEAREST = 2
 
 
+def dpi_for_point(x: int, y: int) -> int:
+    """某个屏幕坐标所在显示器的有效 DPI（96 = 100%，192 = 200%）。
+
+    进程是 Per-Monitor V2 DPI 感知的，Tk 的 `tk scaling` 却是**全局**的（按
+    主屏 DPI 设一次）。所以弹窗要落在高 DPI 副屏上时必须自己按该屏 DPI 缩放，
+    否则窗口尺寸和字都只有一半大。取不到时退回系统 DPI。
+    """
+    try:
+        pt = _POINT(int(x), int(y))
+        _user32.MonitorFromPoint.argtypes = [_POINT, wintypes.DWORD]
+        _user32.MonitorFromPoint.restype = wintypes.HMONITOR
+        hmon = _user32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        if hmon:
+            shcore = ctypes.windll.shcore
+            dx = wintypes.UINT()
+            dy = wintypes.UINT()
+            shcore.GetDpiForMonitor.argtypes = [
+                wintypes.HMONITOR, ctypes.c_int,
+                ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT),
+            ]
+            shcore.GetDpiForMonitor.restype = ctypes.c_long
+            if shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 \
+                    and dx.value > 0:
+                return int(dx.value)
+    except Exception as exc:      # noqa: BLE001 - 非 Windows / 旧系统
+        log.debug("读取显示器 DPI 失败，回落到系统 DPI：%s", exc)
+    return system_dpi()
+
+
+def dpi_scale_for_point(x: int, y: int) -> float:
+    """该坐标所在显示器的缩放倍率（96 DPI = 1.0，夹在 0.5~4.0）。"""
+    return max(0.5, min(4.0, dpi_for_point(x, y) / 96.0))
+
+
+def cursor_monitor_dpi() -> int:
+    """光标所在显示器的 DPI；取不到光标位置时退回系统 DPI。"""
+    try:
+        _user32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
+        _user32.GetCursorPos.restype = wintypes.BOOL
+        pt = _POINT()
+        if _user32.GetCursorPos(ctypes.byref(pt)):
+            return dpi_for_point(pt.x, pt.y)
+    except Exception:             # noqa: BLE001
+        pass
+    return system_dpi()
+
+
+def cursor_monitor_scale() -> float:
+    """光标所在显示器的缩放倍率；取不到光标位置时按系统 DPI 算。"""
+    return max(0.5, min(4.0, cursor_monitor_dpi() / 96.0))
+
+
+def _dpi_for_hmonitor(hmon) -> int:
+    try:
+        if not hmon:
+            return system_dpi()
+        shcore = ctypes.windll.shcore
+        dx = wintypes.UINT()
+        dy = wintypes.UINT()
+        shcore.GetDpiForMonitor.argtypes = [
+            wintypes.HMONITOR, ctypes.c_int,
+            ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT),
+        ]
+        shcore.GetDpiForMonitor.restype = ctypes.c_long
+        if shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 \
+                and dx.value > 0:
+            return int(dx.value)
+    except Exception:             # noqa: BLE001
+        pass
+    return system_dpi()
+
+
+def info_for_point(x: int, y: int) -> tuple[int, tuple[int, int, int, int] | None]:
+    """某个屏幕坐标所在显示器的 `(dpi, 工作区)`，一次查询、同源返回。"""
+    try:
+        _user32.MonitorFromPoint.argtypes = [_POINT, wintypes.DWORD]
+        _user32.MonitorFromPoint.restype = wintypes.HMONITOR
+        _user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR,
+                                            ctypes.POINTER(_MONITORINFOEXW)]
+        _user32.GetMonitorInfoW.restype = wintypes.BOOL
+        hmon = _user32.MonitorFromPoint(_POINT(int(x), int(y)),
+                                        MONITOR_DEFAULTTONEAREST)
+        if not hmon:
+            return system_dpi(), None
+        dpi = _dpi_for_hmonitor(hmon)
+        info = _MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+        if not _user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            return dpi, None
+        r = info.rcWork
+        return dpi, (r.left, r.top, r.right - r.left, r.bottom - r.top)
+    except Exception:             # noqa: BLE001
+        return system_dpi(), None
+
+
+def cursor_monitor_info() -> tuple[int, tuple[int, int, int, int] | None]:
+    """光标所在显示器的 `(dpi, 工作区)`，**同源一次查询**。
+
+    打分窗创建时拿它同时决定缩放倍率和落点，避免先查 DPI 再查工作区时
+    光标跨屏，导致两个值来自不同显示器。
+    """
+    try:
+        _user32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
+        _user32.GetCursorPos.restype = wintypes.BOOL
+        pt = _POINT()
+        if _user32.GetCursorPos(ctypes.byref(pt)):
+            return info_for_point(pt.x, pt.y)
+    except Exception:             # noqa: BLE001
+        pass
+    return system_dpi(), None
+
+
+def monitor_infos() -> list[dict]:
+    """枚举所有显示器，每项含 `hmon` / `device` / `rect` / `work` / `dpi` / `primary`。"""
+    _user32.EnumDisplayMonitors.argtypes = [
+        wintypes.HDC, ctypes.POINTER(_RECT), _MONITORENUMPROC, wintypes.LPARAM,
+    ]
+    _user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR,
+                                        ctypes.POINTER(_MONITORINFOEXW)]
+    _user32.GetMonitorInfoW.restype = wintypes.BOOL
+    found: list[dict] = []
+
+    def _cb(hmon, _hdc, _lprc, _data):  # noqa: ANN001
+        info = _MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+        if _user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            r, w = info.rcMonitor, info.rcWork
+            found.append({
+                "hmon": int(hmon),
+                "device": info.szDevice,
+                "rect": (r.left, r.top, r.right - r.left, r.bottom - r.top),
+                "work": (w.left, w.top, w.right - w.left, w.bottom - w.top),
+                "dpi": _dpi_for_hmonitor(hmon),
+                "primary": bool(info.dwFlags & 1),
+            })
+        return True
+
+    try:
+        _user32.EnumDisplayMonitors(None, None, _MONITORENUMPROC(_cb), 0)
+    except Exception as exc:      # noqa: BLE001
+        log.warning("枚举显示器失败：%s", exc)
+    return found
+
+
+def other_monitor_info(area: tuple[int, int, int, int] | None = None,
+                       hwnd: int | None = None) -> tuple[int, tuple[int, int, int, int]] | None:
+    """「另一块屏」的 `(dpi, 工作区)`；只有一块屏时返回 None。
+
+    `area` 是当前屏工作区（优先，按中心点定位当前 hmon）；没有则按 `hwnd`
+    或光标定位。用于打分窗的「换到另一块屏」按钮——不拖动窗口，直接整窗
+    在目标屏新建，彻底避开 Windows 混合 DPI 拖动时的模态重排与黑边。
+    """
+    try:
+        mons = monitor_infos()
+        if len(mons) < 2:
+            return None
+        cur = None
+        if area is not None:
+            left, top, width, height = area
+            _user32.MonitorFromPoint.argtypes = [_POINT, wintypes.DWORD]
+            _user32.MonitorFromPoint.restype = wintypes.HMONITOR
+            cur = _user32.MonitorFromPoint(
+                _POINT(left + width // 2, top + height // 2),
+                MONITOR_DEFAULTTONEAREST)
+        elif hwnd is not None:
+            _user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+            _user32.MonitorFromWindow.restype = wintypes.HMONITOR
+            cur = _user32.MonitorFromWindow(wintypes.HWND(int(hwnd)),
+                                            MONITOR_DEFAULTTONEAREST)
+        else:
+            _user32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
+            _user32.GetCursorPos.restype = wintypes.BOOL
+            pt = _POINT()
+            if _user32.GetCursorPos(ctypes.byref(pt)):
+                _user32.MonitorFromPoint.argtypes = [_POINT, wintypes.DWORD]
+                _user32.MonitorFromPoint.restype = wintypes.HMONITOR
+                cur = _user32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        for m in mons:
+            if cur is None or m["hmon"] != int(cur):
+                return m["dpi"], m["work"]
+    except Exception as exc:      # noqa: BLE001
+        log.debug("查询另一块显示器失败：%s", exc)
+    return None
+
+
+def window_monitor_info(hwnd: int) -> tuple[int, tuple[int, int, int, int] | None]:
+    """窗口所在显示器的 `(dpi, 工作区)`，**一次查询、同源返回**。
+
+    用 `MonitorFromWindow`（按窗口与显示器的重叠面积判，不看会随窗口尺寸变化
+    而漂移的中心点/光标），再从同一个 `hmon` 取有效 DPI 与 `rcWork`。
+    分两次调用 `dpi_for_window` + `monitor_workarea_for_window` 时，两次之间
+    窗口可能移动/改尺寸，导致 DPI 来自 A 屏、工作区来自 B 屏——跨屏重建时
+    按错误工作区夹取正是"窗口被拽回接缝/尺寸回滚"的一个隐蔽来源。
+    """
+    try:
+        _user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        _user32.MonitorFromWindow.restype = wintypes.HMONITOR
+        _user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR,
+                                            ctypes.POINTER(_MONITORINFOEXW)]
+        _user32.GetMonitorInfoW.restype = wintypes.BOOL
+        hmon = _user32.MonitorFromWindow(wintypes.HWND(int(hwnd)),
+                                         MONITOR_DEFAULTTONEAREST)
+        if not hmon:
+            return system_dpi(), None
+        info = _MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+        work = None
+        if _user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            r = info.rcWork
+            work = (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        return _dpi_for_hmonitor(hmon), work
+    except Exception:             # noqa: BLE001
+        return system_dpi(), None
+
+
+def dpi_for_window(hwnd: int) -> int:
+    """窗口所在显示器的 DPI（用 MonitorFromWindow，按窗口与显示器的重叠面积判）。
+
+    比用「窗口中心点」稳：窗口跨在两屏接缝附近时，尺寸一变中心点就可能跳到
+    另一块屏，导致缩放倍率来回翻转、窗口越重排越乱。
+    """
+    return window_monitor_info(hwnd)[0]
+
+
+def monitor_workarea_for_window(hwnd: int) -> tuple[int, int, int, int] | None:
+    """窗口所在显示器的工作区；取不到返回 None。"""
+    return window_monitor_info(hwnd)[1]
+
+
+def left_mouse_down() -> bool:
+    """左键是否正按着（用于判断用户是不是正在拖动窗口）。"""
+    try:
+        return bool(_user32.GetAsyncKeyState(0x01) & 0x8000)
+    except Exception:             # noqa: BLE001
+        return False
+
+
+def monitor_workarea_for_point(x: int, y: int) -> tuple[int, int, int, int] | None:
+    """某个屏幕坐标所在显示器的工作区 `(x, y, width, height)`；取不到返回 None。"""
+    try:
+        _user32.MonitorFromPoint.argtypes = [_POINT, wintypes.DWORD]
+        _user32.MonitorFromPoint.restype = wintypes.HMONITOR
+        _user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR,
+                                            ctypes.POINTER(_MONITORINFOEXW)]
+        _user32.GetMonitorInfoW.restype = wintypes.BOOL
+        hmon = _user32.MonitorFromPoint(_POINT(int(x), int(y)), MONITOR_DEFAULTTONEAREST)
+        if not hmon:
+            return None
+        info = _MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+        if not _user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            return None
+        r = info.rcWork
+        return (r.left, r.top, r.right - r.left, r.bottom - r.top)
+    except Exception as exc:      # noqa: BLE001 - 非 Windows / API 缺失都当取不到
+        log.debug("取显示器工作区失败：%s", exc)
+        return None
+
+
 def cursor_monitor_workarea() -> tuple[int, int, int, int] | None:
     """光标所在显示器的**工作区**：`(x, y, width, height)`；取不到返回 None。
 
@@ -299,25 +558,10 @@ def cursor_monitor_workarea() -> tuple[int, int, int, int] | None:
     try:
         _user32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
         _user32.GetCursorPos.restype = wintypes.BOOL
-        _user32.MonitorFromPoint.argtypes = [_POINT, wintypes.DWORD]
-        _user32.MonitorFromPoint.restype = wintypes.HMONITOR
-        _user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR,
-                                            ctypes.POINTER(_MONITORINFOEXW)]
-        _user32.GetMonitorInfoW.restype = wintypes.BOOL
-
         pt = _POINT()
         if not _user32.GetCursorPos(ctypes.byref(pt)):
             return None
-        # 注意 `MonitorFromPoint` 的 POINT 是**按值传**的（不是指针）
-        hmon = _user32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
-        if not hmon:
-            return None
-        info = _MONITORINFOEXW()
-        info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
-        if not _user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
-            return None
-        r = info.rcWork
-        return (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        return monitor_workarea_for_point(pt.x, pt.y)
     except Exception as exc:      # noqa: BLE001 - 非 Windows / API 缺失都当取不到
         log.debug("取光标所在显示器失败（回落到主屏）：%s", exc)
         return None

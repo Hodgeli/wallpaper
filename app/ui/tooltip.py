@@ -46,12 +46,14 @@ class Tooltip:
     def __init__(self, widget: tk.Misc, text_fn: TextFn, *,
                  palette: dict[str, str] | None = None,
                  delay: int = DEFAULT_DELAY,
-                 wraplength: int = 460) -> None:
+                 wraplength: int = 460,
+                 font: tuple | None = None) -> None:
         self.widget = widget
         self.text_fn = text_fn
         self.palette = palette or {}
         self.delay = delay
         self.wraplength = wraplength
+        self.font = font
 
         self._win: tk.Toplevel | None = None
         self._label: tk.Label | None = None
@@ -139,6 +141,7 @@ class Tooltip:
         self._label = tk.Label(
             win, text="", justify="left", anchor="w",
             wraplength=self.wraplength, padx=PAD_X, pady=PAD_Y,
+            font=self.font,
             background=self.palette.get("panel_alt") or "#2b2f34",
             foreground=self.palette.get("fg") or "#e7e9ec",
             relief="solid", borderwidth=1,

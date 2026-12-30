@@ -1,8 +1,6 @@
 # WallpaperPicker
 
-从 [wallhaven.cc](https://wallhaven.cc) 搜索、预览、下载壁纸并设为 Windows 桌面背景的桌面工具。
-使用 wallhaven 官方 JSON API，提供图形界面、下载历史、命令行模式与偏好学习。
-仅支持 Windows 10 / 11（x64）。
+从 [wallhaven.cc](https://wallhaven.cc) 搜索、预览、下载壁纸并设为 Windows 桌面背景的桌面工具。使用 wallhaven 官方 JSON API，提供图形界面、下载历史、命令行模式与偏好学习。仅支持 Windows 10 / 11（x64）。
 
 ## 功能概览
 
@@ -26,9 +24,7 @@ WallpaperPicker.exe --rollback   换回上一张壁纸（纯本地，不联网�
 - **历史页**：查看和管理已下载的壁纸，可重新设为壁纸、重新打分、重新下载或移入回收站
 - **设置页**：保存目录、主题、wallhaven API Key、偏好学习参数等
 
-配置、日志、下载记录与偏好数据保存在 `%APPDATA%\auto_wallpaper\`；壁纸默认保存到
-`%USERPROFILE%\Pictures\Wallpapers`。API Key 以明文保存在 `config.json` 中，请勿公开分享
-配置文件或包含个人路径、关键词的日志。
+配置、日志、下载记录与偏好数据保存在 `%APPDATA%\auto_wallpaper\`；壁纸默认保存到 `%USERPROFILE%\Pictures\Wallpapers`。API Key 以明文保存在 `config.json` 中，请勿公开分享配置文件或包含个人路径、关键词的日志。
 
 ## 开发
 
@@ -40,14 +36,13 @@ uv pip install --python .venv/Scripts/python.exe -r requirements-dev.txt
 .venv/Scripts/python.exe -m app        # 启动界面
 ```
 
-运行时依赖只有 `requests` / `Pillow` / `certifi`。测试、打包 exe 与右键菜单注册见
-[`CONTRIBUTING.md`](CONTRIBUTING.md)。
+运行时依赖只有 `requests` / `Pillow` / `certifi`。测试、打包 exe 与右键菜单注册见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
 ## 免责声明
 
 - 本项目是**非官方的第三方工具**，与 wallhaven.cc 及其运营方没有任何隶属、赞助或合作关系。
 - 本项目**不提供、不托管、不缓存任何壁纸图片**；图片著作权属于各自作者，下载后的使用责任由使用者自行承担。
-- 程序按**“原样”**提供，不附带任何担保；作者不对数据丢失、文件被覆盖、账号受限等后果负责。
+- 程序按 **“原样”** 提供，不附带任何担保；作者不对数据丢失、文件被覆盖、账号受限等后果负责。
 - 使用前请阅读完整 [`DISCLAIMER.md`](DISCLAIMER.md)。
 
 ## 开源许可
